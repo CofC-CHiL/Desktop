@@ -79,7 +79,7 @@ const sqlText = (text) => String(text ?? '').replace(/'/g, "''");
 // about 17 seconds to fail, while a second request usually works at once. So if there is no reply
 // after a few seconds, ask again without waiting, and use whichever answer comes first.
 // Bad requests and permission errors are not retried.
-function queryWithRetry(runQuery, { attempts = 4, patience = 4000, pause = 1500 } = {}) {
+function queryWithRetry(runQuery, { attempts = 8, patience = 4000, pause = 1500 } = {}) {
     return new Promise((resolve, reject) => {
         let started = 0, running = 0, finished = false, timer = null;
         const finish = (settle, value) => {
