@@ -75,11 +75,13 @@ const SERVICE_MESSAGE = "This information is temporarily unavailable. Please try
 // Escape apostrophes so text such as O'Neill is safe inside a SQL string
 const sqlText = (text) => String(text ?? '').replace(/'/g, "''");
 
-// Run a query, trying again if the server fails. After a quiet spell the server's first replies take
-// about 17 seconds to fail, while a second request usually works at once. So if there is no reply
-// after a few seconds, ask again without waiting, and use whichever answer comes first.
+// Run a query, trying again if the server fails. After a quiet spell some of the server's connections
+// are dead, and a request that lands on one takes about 17 seconds to fail. So if there is no reply
+// after a few seconds, ask once more and use whichever answer comes first. There are never more than
+// two requests waiting for one query, because more than that fills the server's queue and slows everything.
+// stillWanted stops the repeats when a newer search has replaced this one.
 // Bad requests and permission errors are not retried.
-function queryWithRetry(runQuery, { attempts = 8, patience = 4000, pause = 1500 } = {}) {
+function queryWithRetry(runQuery, { attempts = 6, patience = 5000, pause = 1000, stillWanted = () => true } = {}) {
     return new Promise((resolve, reject) => {
         let started = 0, running = 0, finished = false, timer = null;
         const finish = (settle, value) => {
@@ -88,11 +90,11 @@ function queryWithRetry(runQuery, { attempts = 8, patience = 4000, pause = 1500 
             settle(value);
         };
         const start = async () => {
-            if (finished || started >= attempts) return;
+            if (finished || running >= 2 || started >= attempts || (started > 0 && !stillWanted())) return;
             started++;
             running++;
             clearTimeout(timer);
-            timer = setTimeout(start, patience); // No reply yet: ask again
+            timer = setTimeout(start, patience); // No reply yet: ask once more
             try {
                 const result = await runQuery();
                 if (!finished) finish(resolve, result);
@@ -100,13 +102,12 @@ function queryWithRetry(runQuery, { attempts = 8, patience = 4000, pause = 1500 
                 running--;
                 if (finished) return;
                 const status = error?.details?.httpStatus;
-                if (error?.name === "AbortError" || [400, 401, 403, 498, 499].includes(status)) {
+                const permanent = error?.name === "AbortError" || [400, 401, 403, 498, 499].includes(status);
+                if (permanent || (running === 0 && (started >= attempts || !stillWanted()))) {
                     finish(reject, error);
-                } else if (started < attempts) {
+                } else {
                     clearTimeout(timer);
                     timer = setTimeout(start, pause);
-                } else if (running === 0) {
-                    finish(reject, error);
                 }
             }
         };
@@ -151,7 +152,8 @@ async function hasBuildingInPeopleYear(address) {
 // Addresses are compared without regard to capitals or extra spaces
 const normalizeAddress = (text) => String(text ?? '').trim().replace(/\s+/g, ' ').toUpperCase();
 
-// The list of red dots (OBJECTID and address), fetched once and reused.
+// The list of red dots (OBJECTID, address and location), fetched once and reused, so that opening a dot
+// doesn't need another trip to the server.
 // Dots are linked to place records by address, because place_ID in places_index
 // does not match place_ID in places.
 let pointsIndexRequest = null;
@@ -160,7 +162,7 @@ function getPointsIndex() {
         pointsIndexRequest = queryWithRetry(() => pointsLayer.queryFeatures({
             where: "1=1",
             outFields: ["OBJECTID", "orig_no_street_address"],
-            returnGeometry: false
+            returnGeometry: true
         })).then(results => results.features);
         pointsIndexRequest.catch(() => { pointsIndexRequest = null; }); // Allow another try later
     }
@@ -194,14 +196,10 @@ function handlePointSelection(objectId) {
         currentHighlight.remove();
     }
 
-    // Query the pointsLayer (index layer) by OBJECTID
-    queryWithRetry(() => pointsLayer.queryFeatures({
-        where: `OBJECTID = ${objectId}`,
-        outFields: ["*"],
-        returnGeometry: true
-    })).then(results => {
-        if (results.features.length > 0) {
-        	const selectedFeature = results.features[0];
+    // Find the dot in the list that's already loaded
+    getPointsIndex().then(dots => {
+        const selectedFeature = dots.find(f => Number(f.attributes.OBJECTID) === Number(objectId));
+        if (selectedFeature) {
             const attributes = selectedFeature.attributes;
         	const addressFromIndex = attributes.orig_no_street_address;
             
@@ -696,18 +694,33 @@ reactiveUtils.watch(
     }
 });
     
-    // Add the points layer to the map (at index 1, above the base map)
-    viewElement.map.add(pointsLayer, 1);
-
-    // Get the list of dots ready for searching. If the server was slow to wake up, the map's own
-    // first request for the dots may have failed, so draw them again.
-    const askedAt = Date.now();
-    getPointsIndex().then(() => {
-        if (Date.now() - askedAt > 3500) {
-            pointsLayer.refresh();
-            setTimeout(() => pointsLayer.refresh(), 20000);
-        }
-    }).catch(error => console.error("Could not load the list of places:", error));
+    // Draw the dots from the list that is fetched once, so that zooming and panning don't ask the server
+    // for them again. If the list can't be loaded, let the map ask the server for the dots itself.
+    const addPointsLayer = () => {
+        viewElement.map.add(pointsLayer, Math.max(viewElement.map.layers.indexOf(placesLayer), 0));
+        applyPointsFilter(hiddenPointId);
+        trackLoadingStatus(pointsLayer);
+    };
+    getPointsIndex().then(dots => {
+        pointsLayer = new FeatureLayer({
+            title: "Places index",
+            source: dots.map(({ attributes, geometry }) => ({ attributes: { ...attributes }, geometry })),
+            objectIdField: "OBJECTID",
+            fields: [
+                { name: "OBJECTID", type: "oid" },
+                { name: "orig_no_street_address", type: "string" }
+            ],
+            outFields: ["*"],
+            geometryType: "point",
+            spatialReference: { wkid: 102100 },
+            renderer: points,
+            visible: pointsLayer.visible
+        });
+        addPointsLayer();
+    }).catch(error => {
+        console.error("Could not load the list of places:", error);
+        addPointsLayer();
+    });
     
     // Initialize Graphics Layer for related points
 	//relatedGraphicsLayer = new GraphicsLayer({
@@ -739,8 +752,6 @@ reactiveUtils.watch(
     });
 
 
-    // Start tracking the initial pointsLayer
-    trackLoadingStatus(pointsLayer);
     
     // Listener for typing in the search bar
     searchBar.addEventListener('input', () => {
@@ -915,6 +926,23 @@ const parcelLayer = new FeatureLayer({
     url: "https://lyre.cofc.edu/server/rest/services/shoc/map_index/FeatureServer/0",
 });
 
+// The list of historic maps is short, so it is fetched once and searched here in the browser.
+// Moving the map or choosing a map then needs nothing more from the database.
+let mapListPromise = null;
+function getMapList() {
+    if (!mapListPromise) {
+        mapListPromise = queryWithRetry(() => parcelLayer.queryFeatures({
+            where: "1=1",
+            outFields: ["*"],
+            returnGeometry: true,
+            outSpatialReference: { wkid: 102100 }
+        })).then(results => results.features);
+        mapListPromise.catch(() => { mapListPromise = null; }); // Allow another try later
+    }
+    return mapListPromise;
+}
+const MAP_SEARCH_FIELDS = ["title", "source_caption", "mapyear", "publisher", "map_author", "cartographer", "orig_reposistory", "source_type"];
+
 // Function to query historic map features based on extent, year range, and search text
 function queryCount(extent) {
     // Reset the map results list
@@ -924,41 +952,26 @@ function queryCount(extent) {
 
     const minYear = dateSlider_l.value;
     const maxYear = dateSlider_r.value;
-    let mapYearFilter = `CAST(mapyear AS INTEGER) >= ${minYear} AND CAST(mapyear AS INTEGER) <= ${maxYear}`;
 
-    const searchText = searchBar.value.trim();
-    let searchStrings = [];
-
-    // Add search text filter if available
-    if (searchText) {
-        const term = sqlText(searchText).toUpperCase();
-        searchStrings.push(`(
-            Upper(title) LIKE '%${term}%' OR
-            Upper(source_caption) LIKE '%${term}%' OR
-            mapyear LIKE '%${term}%' OR
-            Upper(publisher) LIKE '%${term}%' OR
-            Upper(map_author) LIKE '%${term}%' OR
-            Upper(cartographer) LIKE '%${term}%' OR
-            Upper(orig_reposistory) LIKE '%${term}%' OR
-            Upper(source_type) LIKE '%${term}%'
-        )`);
-        
-        // Combine year filter with text filter
-        mapYearFilter = `${mapYearFilter} AND ${searchStrings.join(' ')}`;
-    }
-
-    const parcelQuery = {
-        where: mapYearFilter,
-        spatialRelationship: "intersects",
-        geometry: extent,
-        outFields: ["title","cartographer", "mapyear", "service_url", "source_caption", "mapday", "mapmonth", "publisher", "map_author", "orig_reposistory","repository_url", "source_caption","source_type"],
-        returnGeometry: true,
+    const searchText = searchBar.value.trim().toUpperCase();
+    const isWanted = ({ attributes, geometry }) => {
+        const year = parseInt(attributes.mapyear, 10);
+        return year >= Number(minYear) && year <= Number(maxYear)
+            && (!searchText || MAP_SEARCH_FIELDS.some(field => String(attributes[field] ?? '').toUpperCase().includes(searchText)))
+            && (!extent || !geometry?.extent || extent.intersects(geometry.extent));
     };
 
+    const loading = document.createElement("li");
+    loading.className = "list-group-item";
+    loading.textContent = "Loading maps...";
+    resultsList.appendChild(loading);
+
     const requestId = ++mapListRequest;
-    queryWithRetry(() => parcelLayer.queryFeatures(parcelQuery))
-        .then((results) => {
+    getMapList()
+        .finally(() => loading.remove())
+        .then((maps) => {
             if (requestId !== mapListRequest) return; // A newer request has replaced this one
+            const results = { features: maps.filter(isWanted) };
             // 1. Extract and sort features by mapyear
             const sortedFeatures = results.features
             .filter((feature) => feature.attributes.mapyear)
@@ -1053,7 +1066,7 @@ function queryPoints(searchText) {
         returnDistinctValues: true, // Only return unique addresses
     };
     
-    queryWithRetry(() => placesLayer.queryFeatures(placesQuery))
+    queryWithRetry(() => placesLayer.queryFeatures(placesQuery), { stillWanted: () => requestId === placeSearchRequest })
         .then(placesResults => {
             if (requestId !== placeSearchRequest) return null; // A newer search has replaced this one
             if (!placesResults || placesResults.features.length === 0) {
@@ -1154,7 +1167,7 @@ function queryPeople(searchText) {
         returnDistinctValues: false
     };
 
-    queryWithRetry(() => peopleLayer.queryFeatures(peopleQuery)).then((results) => {
+    queryWithRetry(() => peopleLayer.queryFeatures(peopleQuery), { stillWanted: () => requestId === peopleSearchRequest }).then((results) => {
         if (requestId !== peopleSearchRequest) return; // A newer search has replaced this one
         peopleListElement.innerHTML = "";
         const features = results.features;
@@ -1254,16 +1267,10 @@ function queryFeatureLayer(extent) {
         return;
     }
     
-    const parcelQuery = {
-        where: whereClause, // This is the service_url='...' clause
-        spatialRelationship: "intersects",
-        geometry: extent,
-        outFields:  ["title","cartographer", "mapyear", "service_url", "source_caption", "mapday", "mapmonth", "publisher", "map_author", "orig_reposistory","repository_url", "source_caption","source_type"],
-    };
-
-    queryWithRetry(() => parcelLayer.queryFeatures(parcelQuery))
-        .then((results) => {
-            displayResults(results); // Pass results to the display function
+    getMapList()
+        .then((maps) => {
+            // Pass the chosen map to the display function
+            displayResults({ features: maps.filter(f => whereClause === `service_url = '${f.attributes.service_url}'`) });
         })
         .catch((error) => {
             console.error("Error loading historic map:", error);
@@ -1543,17 +1550,10 @@ function openPeoplePanel(feature) {
 window.linkToPlaceFromAddress = function(address) {
     if (!address) return;
 
-    // 1. Query the index layer to find the record for this address
-    const query = pointsLayer.createQuery();
-
-    query.where = `UPPER(orig_no_street_address) = '${sqlText(address).toUpperCase()}'`;
-    
-    query.outFields = ["*"];
-    query.returnGeometry = true;
-
-    queryWithRetry(() => pointsLayer.queryFeatures(query)).then(results => {
-        if (results.features.length > 0) {
-            const placeFeature = results.features[0];
+    // 1. Find the dot for this address in the list that's already loaded
+    getPointsIndex().then(dots => {
+        const placeFeature = dots.find(f => normalizeAddress(f.attributes.orig_no_street_address) === normalizeAddress(address));
+        if (placeFeature) {
             const addr = placeFeature.attributes.orig_no_street_address;
 
             // 2. Switch to the Places tab
