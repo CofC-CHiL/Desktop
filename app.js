@@ -50,13 +50,141 @@ let tileLayer; // Variable to hold the dynamically loaded TileLayer
 let pointsLayer;
 let placesLayer;
 let peopleLayer;
-let lastSelectedOrigFid = null;
 let lastSelectedAddress = null;
 let relatedGraphicsLayer;
 const reactiveUtils = await $arcgis.import("@arcgis/core/core/reactiveUtils.js");
+const FeatureFilter = await $arcgis.import("@arcgis/core/layers/support/FeatureFilter.js");
 let currentLoaderHandle = null; // Stores the active watcher
 let loadingTimer; // Stores the debounce timer
 let timelineFilter = "1=1";
+let trackLoadingStatus = () => {}; // Set up once the map is ready
+let hiddenPointId = null; // OBJECTID of the red dot hidden while its details are shown
+let viewInitialized = false; // Guards against running the map setup twice
+
+// Request counters, so a slow old reply can't overwrite a newer one
+let mapListRequest = 0;
+let placeSearchRequest = 0;
+let peopleSearchRequest = 0;
+let timelineRequest = 0;
+
+// The people come from the 1888 city directory, so they are only linked to 1888 buildings
+const PEOPLE_YEAR = "1888";
+
+const SERVICE_MESSAGE = "This information is temporarily unavailable. Please try again in a few minutes.";
+
+// Escape apostrophes so text such as O'Neill is safe inside a SQL string
+const sqlText = (text) => String(text ?? '').replace(/'/g, "''");
+
+// Run a query, trying again if the server fails. After a quiet spell the server's first replies take
+// about 17 seconds to fail, while a second request usually works at once. So if there is no reply
+// after a few seconds, ask again without waiting, and use whichever answer comes first.
+// Bad requests and permission errors are not retried.
+function queryWithRetry(runQuery, { attempts = 4, patience = 4000, pause = 1500 } = {}) {
+    return new Promise((resolve, reject) => {
+        let started = 0, running = 0, finished = false, timer = null;
+        const finish = (settle, value) => {
+            finished = true;
+            clearTimeout(timer);
+            settle(value);
+        };
+        const start = async () => {
+            if (finished || started >= attempts) return;
+            started++;
+            running++;
+            clearTimeout(timer);
+            timer = setTimeout(start, patience); // No reply yet: ask again
+            try {
+                const result = await runQuery();
+                if (!finished) finish(resolve, result);
+            } catch (error) {
+                running--;
+                if (finished) return;
+                const status = error?.details?.httpStatus;
+                if (error?.name === "AbortError" || [400, 401, 403, 498, 499].includes(status)) {
+                    finish(reject, error);
+                } else if (started < attempts) {
+                    clearTimeout(timer);
+                    timer = setTimeout(start, pause);
+                } else if (running === 0) {
+                    finish(reject, error);
+                }
+            }
+        };
+        start();
+    });
+}
+
+// Resolve to null if an optional lookup fails or takes too long
+function optionalLookup(promise, ms = 5000) {
+    return Promise.race([
+        promise.catch(() => null),
+        new Promise(resolve => setTimeout(() => resolve(null), ms))
+    ]);
+}
+
+// Convert a point to [longitude, latitude], or null if the record has no location
+function toLngLat(geometry) {
+    if (!geometry || !Number.isFinite(geometry.x) || !Number.isFinite(geometry.y)) return null;
+    return webMercatorUtils.xyToLngLat(geometry.x, geometry.y);
+}
+
+// Number of people at an address, or null if unknown. Remembered so each address is only asked once.
+const peopleCounts = new Map();
+async function peopleCountAt(address) {
+    if (!address) return 0;
+    if (peopleCounts.has(address)) return peopleCounts.get(address);
+    const query = peopleLayer.createQuery();
+    query.where = `UPPER(USER_street_number_name) = '${sqlText(address).toUpperCase()}'`;
+    const count = await optionalLookup(peopleLayer.queryFeatureCount(query));
+    if (count !== null) peopleCounts.set(address, count);
+    return count;
+}
+
+// Whether there is a building record from the directory's year at an address (null if unknown)
+async function hasBuildingInPeopleYear(address) {
+    const count = await optionalLookup(placesLayer.queryFeatureCount({
+        where: `UPPER(orig_no_street_address) = '${sqlText(address).toUpperCase()}' AND source_year = '${PEOPLE_YEAR}'`
+    }));
+    return count === null ? null : count > 0;
+}
+
+// Addresses are compared without regard to capitals or extra spaces
+const normalizeAddress = (text) => String(text ?? '').trim().replace(/\s+/g, ' ').toUpperCase();
+
+// The list of red dots (OBJECTID and address), fetched once and reused.
+// Dots are linked to place records by address, because place_ID in places_index
+// does not match place_ID in places.
+let pointsIndexRequest = null;
+function getPointsIndex() {
+    if (!pointsIndexRequest) {
+        pointsIndexRequest = queryWithRetry(() => pointsLayer.queryFeatures({
+            where: "1=1",
+            outFields: ["OBJECTID", "orig_no_street_address"],
+            returnGeometry: false
+        })).then(results => results.features);
+        pointsIndexRequest.catch(() => { pointsIndexRequest = null; }); // Allow another try later
+    }
+    return pointsIndexRequest;
+}
+
+// Red dots whose address appears in a set of place records
+async function findDotsForPlaces(placeFeatures) {
+    const addresses = new Set(placeFeatures.map(f => normalizeAddress(f.attributes.orig_no_street_address)));
+    addresses.delete('');
+    return (await getPointsIndex()).filter(f => addresses.has(normalizeAddress(f.attributes.orig_no_street_address)));
+}
+
+// Filter the red dots in the browser, so the server isn't sent a huge list of IDs
+function applyPointsFilter(excludeId = null) {
+    hiddenPointId = excludeId;
+    const parts = [];
+    if (timelineFilter !== "1=1") parts.push(timelineFilter);
+    if (hiddenPointId !== null) parts.push(`OBJECTID <> ${hiddenPointId}`);
+    const where = parts.join(" AND ");
+    viewElement.view.whenLayerView(pointsLayer).then(layerView => {
+        layerView.filter = where ? new FeatureFilter({ where }) : null;
+    }).catch(error => console.error("Could not filter points:", error));
+}
 
 // Helper function to handle map centering, highlighting, and fetching related details
 function handlePointSelection(objectId) {
@@ -67,19 +195,17 @@ function handlePointSelection(objectId) {
     }
 
     // Query the pointsLayer (index layer) by OBJECTID
-    pointsLayer.queryFeatures({
+    queryWithRetry(() => pointsLayer.queryFeatures({
         where: `OBJECTID = ${objectId}`,
         outFields: ["*"],
         returnGeometry: true
-    }).then(results => {
+    })).then(results => {
         if (results.features.length > 0) {
         	const selectedFeature = results.features[0];
             const attributes = selectedFeature.attributes;
-            const targetPlaceId = attributes.place_ID;
         	const addressFromIndex = attributes.orig_no_street_address;
             
             //  Save state globally (used by updateSliders for refreshing details)
-            lastSelectedOrigFid = targetPlaceId;
             lastSelectedAddress = addressFromIndex;
 
             // Center map and highlight point
@@ -89,7 +215,7 @@ function handlePointSelection(objectId) {
             //});
 
             //  Query the detailed placesLayer and update the sidebar
-            queryAndDisplayPlaces(targetPlaceId, addressFromIndex);
+            queryAndDisplayPlaces(addressFromIndex);
 
             //  Update UI state (show sidebar/switch tab)
             featureNode.style.display = "block";
@@ -104,15 +230,13 @@ function handlePointSelection(objectId) {
             expandIcon.style.display = "none";
             $('#pointsCounter').tab('show');
             
-            //  Refresh related map results (already calls queryPoints if search is active)
-            updateSliders(); 
             
         } else {
             document.getElementById('pointsInfo').innerHTML = "Error: Point data not found.";
         }
     }).catch(error => {
         console.error("Error highlighting or populating feature:", error);
-        document.getElementById('pointsInfo').innerHTML = "Error: Could not process selection.";
+        document.getElementById('pointsInfo').innerHTML = SERVICE_MESSAGE;
     });
 }
 
@@ -129,17 +253,20 @@ function createStringIfNotNull(...variables) {
 }
 
 // Globally define the function to query the placesLayer for related features
-function queryAndDisplayPlaces(origFidValue, originalAddress) {
-    if (origFidValue === null || origFidValue === undefined) {
-        document.getElementById('pointsInfo').innerHTML = `<h3>${originalAddress}</h3><p>Could not retrieve details.</p>`;
+// onlyYear limits the records to one year, whatever the date slider says
+function queryAndDisplayPlaces(originalAddress, onlyYear = null) {
+    if (!originalAddress) {
+        document.getElementById('pointsInfo').innerHTML = `<h3>[Address Unknown]</h3><p>Could not retrieve details.</p>`;
         return;
     }
 
     const minYear = document.getElementById('dateSlider_l').value;
     const maxYear = document.getElementById('dateSlider_r').value;
 
-    // 1. Update the filter to show ONLY the points related to this ID and Year
-    const finalWhereClause = `place_ID = '${origFidValue}' AND CAST(source_year AS INTEGER) >= ${minYear} AND CAST(source_year AS INTEGER) <= ${maxYear}`;
+    // 1. Update the filter to show ONLY the points related to this address and year range
+    const finalWhereClause = `UPPER(orig_no_street_address) = '${sqlText(originalAddress).toUpperCase()}' AND ${onlyYear
+        ? `source_year = '${onlyYear}'`
+        : `CAST(source_year AS INTEGER) >= ${minYear} AND CAST(source_year AS INTEGER) <= ${maxYear}`}`;
     
     // This line replaces .removeAll() and .add()
     placesLayer.definitionExpression = finalWhereClause;
@@ -153,10 +280,10 @@ function queryAndDisplayPlaces(origFidValue, originalAddress) {
 
     document.getElementById('pointsInfo').innerHTML = `<h3>${originalAddress}</h3><p>Loading records...</p>`;
 
-    placesLayer.queryFeatures(query).then(async (results) => {
+    queryWithRetry(() => placesLayer.queryFeatures(query)).then(async (results) => {
     	
         const features = results.features;
-        let contentHTML = `<h3>Structures at ${originalAddress}</h3>`;
+        let contentHTML = `<h3>Structures at ${originalAddress}${onlyYear ? ` (${onlyYear})` : ""}</h3>`;
 
         if (features.length > 0) {
             for (const feature of features) {
@@ -170,17 +297,17 @@ function queryAndDisplayPlaces(origFidValue, originalAddress) {
     				.filter(part => part) 
    					.join(" ");
    					// Create an escaped version of the address for the function call
-					const escapedAddrForPeople = concatAddress.replace(/'/g, "\\'");
+					const escapedAddrForPeople = (attributes.orig_no_street_address ?? "").replace(/'/g, "\\'");
    					const currConcatAddress = [attributes.curr_address_no, attributes.curr_address_street]
     				.filter(part => part) 
    					.join(" ");
                		//const contentTitle = createStringIfNotNull(`<h4>`, attributes.orig_address_no, ` `, attributes.orig_address_street,`</h4>`);
                		const targetId = `placeDetail_${attributes.place_ID}_${attributes.OBJECTID}`;
                		
-               		const peopleQuery = peopleLayer.createQuery();
-                peopleQuery.where = "USER_Street_number_name = '" + concatAddress.replace(/'/g, "''") + "'";
-                // Check if any people exist at this specific address
-                const checkCount = await peopleLayer.queryFeatureCount(peopleQuery);
+                // Only buildings from the directory's year are linked to people
+                const checkCount = String(attributes.source_year) === PEOPLE_YEAR
+                    ? await peopleCountAt(attributes.orig_no_street_address)
+                    : 0;
                 
 const contentTitle = `
     <a style="padding-left:0px;" 
@@ -190,7 +317,7 @@ const contentTitle = `
        data-toggle="collapse" 
        data-target="#${targetId}" 
        aria-expanded="false">
-        <h4>${attributes.function_prime} (${attributes.source_year})</h4>
+        <h4>${attributes.function_prime ?? "use not recorded"} (${attributes.source_year})</h4>
     </a>
 `;
 const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#pointsInfo">`;
@@ -212,7 +339,7 @@ const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#po
         			const currAdd = createStringIfNotNull(`<b>Current Address:</b> `, currConcatAddress,`<br>`);
         			const currMuni = createStringIfNotNull(`<b>Current Municipality:</b> `,attributes.curr_city,`<br>`);
         			const mapURL = attributes.map_url;
-        			const peopleLink = checkCount > 0 ? `<br><a href="javascript:void(0)" onclick="linkToPeopleFromAddress('${escapedAddrForPeople}')">View People at this Address</a>` : "";
+        			const peopleLink = (checkCount === null || checkCount > 0) ? `<br><a href="javascript:void(0)" onclick="linkToPeopleFromAddress('${escapedAddrForPeople}')">View People at this Address</a>` : "";
 
                     contentHTML += `
                         <div class="pointsResultList" style="border-top: 1px solid #ccc; padding-top: 10px; margin-top: 10px;">
@@ -243,7 +370,7 @@ const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#po
         })
         .catch(error => {
             console.error("Error querying placesLayer:", error);
-            document.getElementById('pointsInfo').innerHTML = `<h3>${originalAddress}</h3><p>An error occurred while querying related places.</p>`;
+            document.getElementById('pointsInfo').innerHTML = `<h3>${originalAddress}</h3><p>${SERVICE_MESSAGE}</p>`;
         });
 }
 let peopleCount = 0;
@@ -252,7 +379,7 @@ async function queryAndDisplayPeople(streetAddress) {
 
     // Sanitize address for SQL
     const sanitizedAddress = streetAddress.replace(/'/g, "''");
-    const where = `USER_street_number_name = '${sanitizedAddress}'`;
+    const where = `UPPER(USER_street_number_name) = '${sanitizedAddress.toUpperCase()}'`;
 
     const query = peopleLayer.createQuery();
     query.where = where;
@@ -261,40 +388,39 @@ async function queryAndDisplayPeople(streetAddress) {
     query.outSpatialReference = { wkid: 102100 };
 
     document.getElementById('personInfo').innerHTML = `<p>Loading people at ${streetAddress}...</p>`;
-    
-    let fallbackCoords = null;
-    try {
-        const addrQuery = pointsLayer.createQuery();
-        addrQuery.where = `orig_no_street_address = '${sanitizedAddress}'`;
-        addrQuery.outFields = ["*"];
-        addrQuery.returnGeometry = true;
-        const addrResults = await pointsLayer.queryFeatures(addrQuery);
-        if (addrResults.features.length > 0) {
-            const geom = addrResults.features[0].geometry;
-            const lngLat = webMercatorUtils.xyToLngLat(geom.x, geom.y);
-            fallbackCoords = { lon: lngLat[0], lat: lngLat[1] };
-        }
-    } catch (e) { console.warn("Fallback address lookup failed", e); }
 
+    if (await hasBuildingInPeopleYear(streetAddress) === false) {
+        document.getElementById('personInfo').innerHTML = `<h3>People at ${streetAddress}</h3><p>There is no ${PEOPLE_YEAR} building record at this address, so no people are linked to it.</p>`;
+        document.getElementById("peopleCounter").innerHTML = "People";
+        return;
+    }
     
-    peopleLayer.queryFeatures(query).then(results => {
+    queryWithRetry(() => peopleLayer.queryFeatures(query)).then(async (results) => {
         const features = results.features;
         let contentHTML = `<h3>People at ${streetAddress}</h3>`;
+
+        // Many people have no location of their own, so use the address's location if there is one
+        let fallbackCoords = null;
+        if (features.some(f => !toLngLat(f.geometry))) {
+            const addrQuery = pointsLayer.createQuery();
+            addrQuery.where = `orig_no_street_address = '${sanitizedAddress}'`;
+            addrQuery.returnGeometry = true;
+            const addrResults = await optionalLookup(pointsLayer.queryFeatures(addrQuery));
+            fallbackCoords = toLngLat(addrResults?.features[0]?.geometry);
+        }
 
         if (features.length > 0) {
         	for (const feature of features) {
                 const attr = feature.attributes;
-                const y = feature.geometry.y;
-                	const x = feature.geometry.x;
-                	const [long, lat] = webMercatorUtils.xyToLngLat(x, y);
+                const coords = toLngLat(feature.geometry) ?? fallbackCoords;
                 	
-                const targetId = `placeDetail_${attr.USER_cd_1888_ID}`;
+                const targetId = `personDetail_${attr.ObjectID}`;
                 	
-            	let boardOwnsText = '';
-            	if (attr.resident_boards === "r") {
-                	boardOwnsText = "owns";
-            	} else if (attr.resident_boards === "bds") {
-                	boardOwnsText = "boards";
+            	let residenceStatus = '';
+            	if (attr.USER_resident_boards === "r") {
+                	residenceStatus = "resides";
+            	} else if (attr.USER_resident_boards === "bds") {
+                	residenceStatus = "boards";
             	}
 				
 				const escapedLinkAddr = streetAddress.replace(/'/g, "\\'");
@@ -306,13 +432,13 @@ async function queryAndDisplayPeople(streetAddress) {
     			const office = createStringIfNotNull(`<b>Business Address:</b> `, attr.USER_Office_Business_Address, `<br>`);
     			const residence = createStringIfNotNull(`<b>Residence:</b> `, attr.USER_Residence_cityDirect, `<br>`);
     			const description = createStringIfNotNull(`<b>Other Description:</b> `, attr.USER_Other_desription, `<br>`);
-    			const boardRent = boardOwnsText ? `<b>Boards or Owns:</b> ${boardOwnsText}<br>` : '';
+    			const boardRent = residenceStatus ? `<b>Boards or Resides:</b> ${residenceStatus}<br>` : '';
     			const POC = attr.USER_POC ? `<b>Person of Color:</b> True<br>` : '';
     			const businessName = createStringIfNotNull(`<b>Business Name:</b> `, attr.USER_Business_Name, `<br>`);
 
                 const contentTitle = `
     <a style="padding-left:0px;" 
-       onclick="highlightPointByCoords(${long}, ${lat})" 
+       onclick="${coords ? `highlightPointByCoords(${coords[0]}, ${coords[1]})` : ''}" 
        class="dropdown-toggle btn d-flex justify-content-between align-items-center" 
        role="button" 
        data-toggle="collapse" 
@@ -322,7 +448,7 @@ async function queryAndDisplayPeople(streetAddress) {
     </a>
 `;
 
-const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#pointsInfo">`;
+const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#personInfo">`;
 					const endOfCollapse = `</div>`;
                 contentHTML += `
 				<div class="pointsResultList" style="border-top: 1px solid #ccc; padding-top: 10px; margin-top: 10px;">
@@ -335,7 +461,7 @@ const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#po
                 ${description || ''}
                 ${boardRent || ''}
                 ${POC || ''}
-                <a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${long}, ${lat}], zoom: 19}); highlightPointByCoords(${long}, ${lat}); return false;">Zoom to Person</a><br>
+                ${coords ? `<a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${coords[0]}, ${coords[1]}], zoom: 19}); highlightPointByCoords(${coords[0]}, ${coords[1]}); return false;">Zoom to Person</a><br>` : ''}
                 <a href="javascript:void(0)" onclick="linkToPlaceFromAddress('${escapedLinkAddr}')">View Place Info</a>
                 ${endOfCollapse}</div>
                     `;
@@ -348,7 +474,8 @@ const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#po
         document.getElementById("peopleCounter").innerHTML = `People (${features.length})`;
     })
         .catch(error => {
-        console.error("Error querying pointsLayer:", error);
+        console.error("Error querying peopleLayer:", error);
+        document.getElementById('personInfo').innerHTML = `<h3>People at ${streetAddress}</h3><p>${SERVICE_MESSAGE}</p>`;
         });
 }
 // Function to highlight a visible point by coordinates (used by Zoom link)
@@ -451,21 +578,18 @@ const points = {
 // (Initialization and Event Listeners that require a loaded view)
 // ====================================================================
 
-viewElement.addEventListener("arcgisViewReadyChange", () => {
+const initializeView = () => {
+    if (viewInitialized || !viewElement.ready) return;
+    viewInitialized = true;
     // === Debounce Function and Map Extent Watcher ===
  const loaderContainer = document.getElementById("loader-container");
     
     // Start with the loader visible
     loaderContainer.style.display = "block";
 
-    // Wait until the map environment is stable for the VERY FIRST time
-    reactiveUtils.whenOnce(() => !viewElement.view.updating).then(() => {
-        updateSliders(); 
-    	queryPeople("");
-    });
 
     // Function to show/hide loader based on layer status
-const trackLoadingStatus = (layer) => {
+trackLoadingStatus = (layer) => {
     const loaderContainer = document.getElementById("loader-container");
     if (!layer || !loaderContainer) return;
 
@@ -488,8 +612,12 @@ const trackLoadingStatus = (layer) => {
                 } else {
                     loaderContainer.style.display = "none";
                 }
-            }
+            },
+            { initial: true }
         );
+    }).catch((error) => {
+        console.error("Layer could not be displayed:", error);
+        loaderContainer.style.display = "none";
     });
 };
 
@@ -503,13 +631,19 @@ reactiveUtils.watch(
 
     // A simple debounce function to limit how often a query is called during pan/zoom
     let timeout;
-    function debounceQuery(extent) {
+    let searchPending = false;
+    function debounceQuery(extent, searchChanged = false) {
+        searchPending = searchPending || searchChanged;
         clearTimeout(timeout);
         timeout = setTimeout(() => {
             queryCount(extent); // Queries historic maps in the current extent
-            queryPoints(searchBar.value.trim()); // Re-query points based on extent/search
-            queryPeople(searchBar.value.trim()); 
-        }, 500); // Wait 500ms after the user stops panning/zooming
+            // Places and people don't depend on the extent, so only re-query them when the search changes
+            if (searchPending) {
+                searchPending = false;
+                queryPoints(searchBar.value.trim());
+                queryPeople(searchBar.value.trim());
+            }
+        }, 500); // Wait 500ms after the user stops panning, zooming or typing
     }
     
     // === Points Layer Initialization ===
@@ -564,6 +698,16 @@ reactiveUtils.watch(
     
     // Add the points layer to the map (at index 1, above the base map)
     viewElement.map.add(pointsLayer, 1);
+
+    // Get the list of dots ready for searching. If the server was slow to wake up, the map's own
+    // first request for the dots may have failed, so draw them again.
+    const askedAt = Date.now();
+    getPointsIndex().then(() => {
+        if (Date.now() - askedAt > 3500) {
+            pointsLayer.refresh();
+            setTimeout(() => pointsLayer.refresh(), 20000);
+        }
+    }).catch(error => console.error("Could not load the list of places:", error));
     
     // Initialize Graphics Layer for related points
 	//relatedGraphicsLayer = new GraphicsLayer({
@@ -600,10 +744,7 @@ reactiveUtils.watch(
     
     // Listener for typing in the search bar
     searchBar.addEventListener('input', () => {
-    	const text = searchBar.value.trim();
-        debounceQuery(viewElement.extent);
-        queryPoints(text);
-    	queryPeople(text);
+        debounceQuery(viewElement.extent, true);
         // Show/expand sidebar when search input starts
         featureNode.style.display = "block";
         if (window.innerWidth < 850) {
@@ -622,7 +763,7 @@ reactiveUtils.watch(
     searchButton.addEventListener('click', () => {
 		searchBar.value = "";
 		searchButton.innerHTML= "Search";
-		debounceQuery(viewElement.extent);
+		debounceQuery(viewElement.extent, true);
     });
     
     // Listener for map click (hitTest for points)
@@ -669,8 +810,6 @@ viewElement.view.on("click", (event) => {
     		const objectId = prefix.OBJECTID;
     		const streetAddress = prefix.orig_no_street_address;
             
-            const targetPlaceId = prefix.place_ID;
-            
             // Clear existing highlights
             if (currentHighlight) {
                 currentHighlight.remove();
@@ -678,21 +817,18 @@ viewElement.view.on("click", (event) => {
             }
 
             // Hide the red dot to show the yellow detail underneath
-            if (pointsLayer) {
-        		pointsLayer.definitionExpression = `${timelineFilter} AND OBJECTID <> ${objectId}`;
-    		}
+            applyPointsFilter(objectId);
     		
     		if (peopleLayer) {
-        		const sanitizedAddress = streetAddress.replace(/'/g, "''");
+        		const sanitizedAddress = sqlText(streetAddress);
         		peopleLayer.definitionExpression = `USER_Street_number_name = '${sanitizedAddress}'`;
     		}
     		
     		queryAndDisplayPeople(streetAddress);
 
             // Save state and fetch detailed records
-            lastSelectedOrigFid = targetPlaceId;
     		lastSelectedAddress = streetAddress;
-    		queryAndDisplayPlaces(targetPlaceId, streetAddress);
+    		queryAndDisplayPlaces(streetAddress);
 
             // Open and switch sidebar tabs
             featureNode.style.display = "block";
@@ -702,7 +838,7 @@ viewElement.view.on("click", (event) => {
         } 
         // Reset if clicking empty map space
         else if (!detailedResult && !indexResult) {
-            if (pointsLayer) pointsLayer.definitionExpression = timelineFilter;
+            applyPointsFilter();
     		if (placesLayer) placesLayer.definitionExpression = "1=0";
     		if (peopleLayer) {
         peopleLayer.visible = false;
@@ -763,12 +899,11 @@ if (selectedValue === "places") {
         }
     });
     
-    reactiveUtils.whenOnce(() => !viewElement.view.updating).then(() => {
-    updateSliders(); // Run the initial filter only after the map is ready
+    // Load the lists straight away, so they still appear if the red dots are slow
+    updateSliders();
     queryPeople("");
-});
 
-});
+};
 
 // ====================================================================
 // 3. STANDALONE FUNCTIONS AND LISTENERS
@@ -796,15 +931,16 @@ function queryCount(extent) {
 
     // Add search text filter if available
     if (searchText) {
+        const term = sqlText(searchText).toUpperCase();
         searchStrings.push(`(
-            Upper(title) LIKE '%${searchText.toUpperCase()}%' OR
-            Upper(source_caption) LIKE '%${searchText.toUpperCase()}%' OR
-            mapyear LIKE '%${searchText}%' OR
-            Upper(publisher) LIKE '%${searchText.toUpperCase()}%' OR
-            Upper(map_author) LIKE '%${searchText.toUpperCase()}%' OR
-            Upper(cartographer) LIKE '%${searchText.toUpperCase()}%' OR
-            Upper(orig_reposistory) LIKE '%${searchText.toUpperCase()}%' OR
-            Upper(source_type) LIKE '%${searchText.toUpperCase()}%'
+            Upper(title) LIKE '%${term}%' OR
+            Upper(source_caption) LIKE '%${term}%' OR
+            mapyear LIKE '%${term}%' OR
+            Upper(publisher) LIKE '%${term}%' OR
+            Upper(map_author) LIKE '%${term}%' OR
+            Upper(cartographer) LIKE '%${term}%' OR
+            Upper(orig_reposistory) LIKE '%${term}%' OR
+            Upper(source_type) LIKE '%${term}%'
         )`);
         
         // Combine year filter with text filter
@@ -819,9 +955,10 @@ function queryCount(extent) {
         returnGeometry: true,
     };
 
-    parcelLayer
-        .queryFeatures(parcelQuery)
+    const requestId = ++mapListRequest;
+    queryWithRetry(() => parcelLayer.queryFeatures(parcelQuery))
         .then((results) => {
+            if (requestId !== mapListRequest) return; // A newer request has replaced this one
             // 1. Extract and sort features by mapyear
             const sortedFeatures = results.features
             .filter((feature) => feature.attributes.mapyear)
@@ -829,8 +966,8 @@ function queryCount(extent) {
             
             mapsCounter.innerHTML = `Maps (${sortedFeatures.length})`; // Update map count in tab
 
-            // 2. Track seen years to avoid duplicate map entries
-            const seenYears = new Set();
+            // 2. Track seen services to avoid duplicate map entries (two maps can share a year)
+            const seenServices = new Set();
 
             // 3. Create and append sorted options to the results list
             sortedFeatures.forEach((feature) => {
@@ -838,8 +975,8 @@ function queryCount(extent) {
                 const title = feature.attributes.title;
                 const service_url = feature.attributes.service_url;
 
-                if (seenYears.has(year)) return;
-                seenYears.add(year);
+                if (seenServices.has(service_url)) return;
+                seenServices.add(service_url);
 
                 const option = document.createElement("li");
                 option.innerHTML = `${year} ${title}`;
@@ -849,6 +986,12 @@ function queryCount(extent) {
                 option.setAttribute("class", `list-group-item`);
                 resultsList.appendChild(option);
             });
+        })
+        .catch((error) => {
+            if (requestId !== mapListRequest) return;
+            console.error("Error querying map index:", error);
+            mapsCounter.innerHTML = "Maps";
+            resultsList.insertAdjacentHTML("beforeend", `<li value="1=0" class="list-group-item">${SERVICE_MESSAGE}</li>`);
         });
 };
 
@@ -857,6 +1000,7 @@ function queryPoints(searchText) {
     const pointListElement = document.getElementById("point-list");
     pointListElement.innerHTML = '';
     pointsCounter.innerHTML = `Places`;
+    const requestId = ++placeSearchRequest;
     
     // Get the current date range values from the sliders
     const minYear = document.getElementById('dateSlider_l').value;
@@ -871,26 +1015,27 @@ function queryPoints(searchText) {
         return; 
     }
     
-    pointListElement.innerHTML = ''; // Clear the list
+    pointListElement.innerHTML = '<li class="list-group-item">Searching...</li>';
     
     //  Add text filter if available
     if (searchText) {
+        const term = sqlText(searchText).toUpperCase();
         const searchFilter = `(
-            UPPER(orig_address_no) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(orig_address_street) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(prime_material) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(add_material) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(function_prime) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(function_second) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(place_source) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(place_descript) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(curr_address_no) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(curr_address_street) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(orig_city) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(curr_city) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(source_year) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(orig_address_no || ' ' || orig_address_street) LIKE '%${searchText.toUpperCase()}%' OR
-            UPPER(curr_address_no || ' ' || curr_address_street) LIKE '%${searchText.toUpperCase()}%'
+            UPPER(orig_address_no) LIKE '%${term}%' OR
+            UPPER(orig_address_street) LIKE '%${term}%' OR
+            UPPER(prime_material) LIKE '%${term}%' OR
+            UPPER(add_material) LIKE '%${term}%' OR
+            UPPER(function_prime) LIKE '%${term}%' OR
+            UPPER(function_second) LIKE '%${term}%' OR
+            UPPER(place_source) LIKE '%${term}%' OR
+            UPPER(place_descript) LIKE '%${term}%' OR
+            UPPER(curr_address_no) LIKE '%${term}%' OR
+            UPPER(curr_address_street) LIKE '%${term}%' OR
+            UPPER(orig_city) LIKE '%${term}%' OR
+            UPPER(curr_city) LIKE '%${term}%' OR
+            UPPER(source_year) LIKE '%${term}%' OR
+            UPPER(orig_address_no || ' ' || orig_address_street) LIKE '%${term}%' OR
+            UPPER(curr_address_no || ' ' || curr_address_street) LIKE '%${term}%'
         )`;
         whereClause = `${whereClause} AND ${searchFilter}`;
     } else {
@@ -902,14 +1047,15 @@ function queryPoints(searchText) {
     // Query the detailed placesLayer for matching records
     const placesQuery = {
         where: whereClause,
-        // Need place_ID to match back to pointsLayer (as ORIG_FID) and OBJECTID for filtering the point layer results
-        outFields: ["place_ID", "OBJECTID", "place_descript"], 
+        // The address links each record back to its red dot
+        outFields: ["orig_no_street_address"],
         returnGeometry: false,
-        returnDistinctValues: true, // Only return unique place_ID values
+        returnDistinctValues: true, // Only return unique addresses
     };
     
-    placesLayer.queryFeatures(placesQuery)
+    queryWithRetry(() => placesLayer.queryFeatures(placesQuery))
         .then(placesResults => {
+            if (requestId !== placeSearchRequest) return null; // A newer search has replaced this one
             if (!placesResults || placesResults.features.length === 0) {
                 // If no features found in detailed layer, update UI and exit promise chain cleanly
                 pointListElement.innerHTML = `<li class="list-group-item">No records found matching your search and date range.</li>`;
@@ -917,27 +1063,17 @@ function queryPoints(searchText) {
                 return null; // Return null to signal subsequent .then blocks to stop
             }
 
-            // Extract unique ORIG_FID values (from placesLayer.place_ID)
-            const placeIds = placesResults.features.map(f => f.attributes.place_ID).filter(id => id);
-            
-            // Build the filter for the pointsLayer (index layer)
-            const uniquePlaceIdsFilter = `place_ID IN ('${placeIds.join("','")}')`;
-
-            // 4. Query the pointsLayer (index layer) to get the point addresses and OBJECTIDs
-            return pointsLayer.queryFeatures({
-                where: uniquePlaceIdsFilter,
-                outFields: ["*"],
-                returnGeometry: false
-            });
+            // Find the red dots at those addresses
+            return findDotsForPlaces(placesResults.features);
         })
         .then(pointResults => {
         
         	// Check if we received valid results from the previous step
-            if (!pointResults) {
+            if (!pointResults || requestId !== placeSearchRequest) {
                 return; // Exit if the previous step returned null
             }
             
-            const features = pointResults.features;
+            const features = pointResults;
 
             pointsCounter.innerHTML = `Places (${features.length})`;
             
@@ -954,6 +1090,7 @@ function queryPoints(searchText) {
             });
             
             // 5. Populate the list
+            pointListElement.innerHTML = '';
             sortedFeatures.forEach(feature => {
                 const attributes = feature.attributes;
                 const listItem = document.createElement("li");
@@ -969,9 +1106,10 @@ function queryPoints(searchText) {
             
         })
         .catch(error => {
+            if (requestId !== placeSearchRequest) return;
             console.error("Error querying places/points layers:", error);
-            pointListElement.innerHTML = `<li class="list-group-item">Error retrieving search results.</li>`;
-            pointsCounter.innerHTML = `Places (0)`;
+            pointListElement.innerHTML = `<li class="list-group-item">${SERVICE_MESSAGE}</li>`;
+            pointsCounter.innerHTML = `Places`;
         });
 }
 
@@ -982,6 +1120,8 @@ function queryPeople(searchText) {
     
     if (!peopleLayer) return;
     
+    const requestId = ++peopleSearchRequest;
+
     // Clear list and show default if no search
     if (!searchText) {
         peopleListElement.innerHTML = `<li class="list-group-item">Use the search bar to search people on the map.</li>`;
@@ -989,18 +1129,22 @@ function queryPeople(searchText) {
         return; 
     }
 	
+    peopleListElement.innerHTML = '<li class="list-group-item">Searching...</li>';
+    peopleCounter.innerHTML = `People`;
+
     // Build the query
+    const term = sqlText(searchText).toUpperCase();
     const searchFilter = `(
-    UPPER(USER_Given_Name || ' ' || USER_Surname) LIKE '%${searchText.toUpperCase()}%' OR
-    UPPER(USER_Name_as_given) LIKE '%${searchText.toUpperCase()}%' OR 
-    UPPER(USER_Occupation_title__business_CityDir) LIKE '%${searchText.toUpperCase()}%' OR 
-    UPPER(USER_cccupation_title) LIKE '%${searchText.toUpperCase()}%' OR
-    UPPER(USER_business_name_employer) LIKE '%${searchText.toUpperCase()}%' OR
-    UPPER(USER_Office_Business_Address) LIKE '%${searchText.toUpperCase()}%' OR
-    UPPER(USER_Street) LIKE '%${searchText.toUpperCase()}%' OR 
-    UPPER(USER_Given_Name) LIKE '%${searchText.toUpperCase()}%' OR
-    UPPER(USER_Surname) LIKE '%${searchText.toUpperCase()}%' OR
-    UPPER(USER_Salutation) LIKE '%${searchText.toUpperCase()}%'
+    UPPER(USER_Given_Name || ' ' || USER_Surname) LIKE '%${term}%' OR
+    UPPER(USER_Name_as_given) LIKE '%${term}%' OR 
+    UPPER(USER_Occupation_title__business_CityDir) LIKE '%${term}%' OR 
+    UPPER(USER_cccupation_title) LIKE '%${term}%' OR
+    UPPER(USER_business_name_employer) LIKE '%${term}%' OR
+    UPPER(USER_Office_Business_Address) LIKE '%${term}%' OR
+    UPPER(USER_Street) LIKE '%${term}%' OR 
+    UPPER(USER_Given_Name) LIKE '%${term}%' OR
+    UPPER(USER_Surname) LIKE '%${term}%' OR
+    UPPER(USER_Salutation) LIKE '%${term}%'
 )`;
 
     const peopleQuery = {
@@ -1010,7 +1154,8 @@ function queryPeople(searchText) {
         returnDistinctValues: false
     };
 
-    peopleLayer.queryFeatures(peopleQuery).then((results) => {
+    queryWithRetry(() => peopleLayer.queryFeatures(peopleQuery)).then((results) => {
+        if (requestId !== peopleSearchRequest) return; // A newer search has replaced this one
         peopleListElement.innerHTML = "";
         const features = results.features;
         peopleCount = features.length;
@@ -1040,7 +1185,11 @@ function queryPeople(searchText) {
     		});
             peopleListElement.appendChild(li);
         });
-    }).catch(error => console.error("Error querying people:", error));
+    }).catch(error => {
+        if (requestId !== peopleSearchRequest) return;
+        console.error("Error querying people:", error);
+        peopleListElement.innerHTML = `<li class="list-group-item">${SERVICE_MESSAGE}</li>`;
+    });
 }
 //	Listener for clicking the source map link in the points info tab
 pointsInfo.addEventListener("click", (event) => {
@@ -1112,13 +1261,13 @@ function queryFeatureLayer(extent) {
         outFields:  ["title","cartographer", "mapyear", "service_url", "source_caption", "mapday", "mapmonth", "publisher", "map_author", "orig_reposistory","repository_url", "source_caption","source_type"],
     };
 
-    parcelLayer
-        .queryFeatures(parcelQuery)
+    queryWithRetry(() => parcelLayer.queryFeatures(parcelQuery))
         .then((results) => {
             displayResults(results); // Pass results to the display function
         })
         .catch((error) => {
-            console.log(error.error);
+            console.error("Error loading historic map:", error);
+            mapsInfo.innerHTML = SERVICE_MESSAGE;
         });
 }
 
@@ -1140,13 +1289,6 @@ function displayResults(results) {
         mapsInfo.innerHTML = "No maps selected"
     }
     
-    // Remove the points layer temporarily for correct Z-ordering
-    const existingPointsLayer = viewElement.map.layers.find(layer => layer.url && layer.url.includes("places"));
-    if (existingPointsLayer) {
-    	const isPointsVisible = existingPointsLayer.visible; 
-        viewElement.map.remove(existingPointsLayer);
-    }
-
     // Create the new TileLayer with current opacity setting
     const initialOpacity = parseFloat(opacityInput.value) / 100;
     tileLayer = new TileLayer({
@@ -1154,11 +1296,14 @@ function displayResults(results) {
         opacity: initialOpacity,
     });
 
-    // Add the tile layer at index 0 (bottom)
+    // Add the tile layer at index 0 (bottom), underneath the existing points layers
     viewElement.map.add(tileLayer, 0);
     
     //Concat date
-    const m = Intl.DateTimeFormat('en', { month: 'long' }).format(new Date(mapPrefix.mapmonth));
+    const monthNumber = parseInt(mapPrefix.mapmonth, 10);
+    const m = monthNumber >= 1 && monthNumber <= 12
+        ? Intl.DateTimeFormat('en', { month: 'long' }).format(new Date(2000, monthNumber - 1, 1))
+        : null; // No month recorded
     let d = mapPrefix.mapday;
 
 	if (mapPrefix.mapday !== null && mapPrefix.mapday !== undefined) {
@@ -1186,29 +1331,19 @@ function displayResults(results) {
 				}
     mapsInfo.innerHTML = `<h3>${mapPrefix.mapyear ?? '[date unknown]'} ${mapPrefix.title ?? '[untitled]'}</h3>
         <b>Title:</b> ${mapPrefix.title ?? '[untitled]'}<br>
-        <b>Date:</b> ${date ?? `[unknown]`}<br>
+        <b>Date:</b> ${date || `[unknown]`}<br>
         ${platType ?? ''}
         ${platDesc ?? ''}
         ${platPub ?? ''}
         ${platAuth ?? ''}
         ${platCart ?? ''}
-        <b>Original Repository:</b> <a target="_blank" href=${mapPrefix.repository_url}>${mapPrefix.orig_reposistory ?? ''}</a><hr>
-        <a target="_blank" href=${mapPrefix.service_url}>View Service URL</a><br>
+        <b>Original Repository:</b> ${mapPrefix.repository_url
+            ? `<a target="_blank" href="${mapPrefix.repository_url}">${mapPrefix.orig_reposistory ?? 'View repository'}</a>`
+            : (mapPrefix.orig_reposistory ?? '[unknown]')}<hr>
+        <a target="_blank" href="${mapPrefix.service_url}">View Service URL</a><br>
         <a href="javascript:void(0)" onclick="window.zoomToTileLayerExtent(); return false;">Zoom to Map Extent</a>
         `;
 
-    // Re-add the points layer on top of the tile layer (at index 1)
-    const newPointsLayer = new FeatureLayer({
-        url: "https://lyre.cofc.edu/server/rest/services/shoc/places_index/FeatureServer/0",
-    	outFields: ["*"],
-        //url: "https://lyre.cofc.edu/server/rest/services/shoc/places/FeatureServer/0",
-        //outFields: ["orig_address_no", "orig_address_street", "orig_city", "prime_material", "add_material", "function_prime", "place_descript", "place_source", "source_year", "OBJECTID", "max_stories","function_second", "curr_address_no","curr_address_street","curr_city", "bldg_ID","map_url","place_ID"],
-        renderer: points, // Reusing the defined renderer
-        id: "pointsLayer", // Give the layer an ID for easy referencing
-        visible: pointsSwitch.checked, 
-    });
-    viewElement.map.add(newPointsLayer, 1);
-    
     // Define the symbol for the map extent boundary graphic
     const symbol = {
         type: "simple-fill",
@@ -1228,9 +1363,7 @@ function displayResults(results) {
     viewElement.closePopup();
     viewElement.graphics.removeAll(); // Clear previous map boundary
     viewElement.graphics.addMany(results.features); // Add the new map boundary graphic
-    pointsLayer = newPointsLayer;
-    
-    trackLoadingStatus(pointsLayer);
+    trackLoadingStatus(tileLayer);
 }
 
 // Listener for Opacity Slider input
@@ -1245,6 +1378,35 @@ opacityInput.addEventListener('input', function() {
 });
 
 let sliderTimeout;
+
+// Work out which places fall in the date range, then filter the red dots to match
+function syncPointsWithTimeline(minVal, maxVal) {
+    const requestId = ++timelineRequest;
+
+    // The full range includes everything, so there is nothing to ask the server
+    if (minVal <= Number(dateSlider_l.min) && maxVal >= Number(dateSlider_r.max)) {
+        timelineFilter = "1=1";
+        applyPointsFilter(hiddenPointId);
+        return;
+    }
+
+    const pointQuery = {
+        where: `CAST(source_year AS INTEGER) >= ${minVal} AND CAST(source_year AS INTEGER) <= ${maxVal}`,
+        outFields: ["orig_no_street_address"],
+        returnDistinctValues: true,
+        returnGeometry: false
+    };
+
+    queryWithRetry(() => placesLayer.queryFeatures(pointQuery))
+        .then((results) => findDotsForPlaces(results.features))
+        .then((dots) => {
+        if (requestId !== timelineRequest) return; // The slider has moved again
+        timelineFilter = dots.length > 0
+            ? `OBJECTID IN (${dots.map(f => f.attributes.OBJECTID).join(",")})`
+            : "1=0";
+        applyPointsFilter(hiddenPointId);
+    }).catch(err => console.error("Timeline Sync Error:", err));
+}
 
 // Function to handle dual date range slider updates and debounce map query
 function updateSliders() {
@@ -1275,38 +1437,15 @@ function updateSliders() {
         }
     	
         queryCount(viewElement.extent); // Re-query maps with new date range
-        // REFRESH POINTS LIST if search is active
-       const syncPointsWithTimeline = () => {
-            const pointQuery = placesLayer.createQuery();
-            pointQuery.where = `CAST(source_year AS INTEGER) >= ${minVal} AND CAST(source_year AS INTEGER) <= ${maxVal}`;
-            pointQuery.outFields = ["place_ID"];
-            pointQuery.returnDistinctValues = true;
-            pointQuery.returnGeometry = false;
-
-            placesLayer.queryFeatures(pointQuery).then((results) => {
-                const validIds = results.features.map(f => f.attributes.place_ID).filter(id => id);
-                
-                if (validIds.length > 0) {
-                    timelineFilter = `place_ID IN ('${validIds.join("','")}')`;
-                } else {
-                    timelineFilter = "1=0";
-                }
-                
-                // Apply the filter to the red dots
-                pointsLayer.definitionExpression = timelineFilter;
-
-            }).catch(err => console.error("Timeline Sync Error:", err));
-        };
-
-        syncPointsWithTimeline();
+        syncPointsWithTimeline(minVal, maxVal);
 
         // 3. Refresh Search/Selection (Existing logic)
         const searchText = searchBar.value.trim();
         if (searchText) {
             queryPoints(searchText);
         }
-        if (lastSelectedOrigFid !== null && lastSelectedAddress !== null) {
-            queryAndDisplayPlaces(lastSelectedOrigFid, lastSelectedAddress);
+        if (lastSelectedAddress !== null) {
+            queryAndDisplayPlaces(lastSelectedAddress);
         }
     }, 300);
 }
@@ -1342,11 +1481,11 @@ function openPeoplePanel(feature) {
 
     // 3. Prepare the Content Strings
     const streetAddress = attr.USER_street_number_name;
-    let boardOwnsText = '';
-            	if (attr.resident_boards === "r") {
-                	boardOwnsText = "owns";
-            	} else if (attr.resident_boards === "bds") {
-                	boardOwnsText = "boards";
+    let residenceStatus = '';
+            	if (attr.USER_resident_boards === "r") {
+                	residenceStatus = "resides";
+            	} else if (attr.USER_resident_boards === "bds") {
+                	residenceStatus = "boards";
             	}
                 // Format Name
                 const nameParts = [attr.USER_Salutation, attr.USER_Given_Name, attr.USER_Surname];
@@ -1356,7 +1495,7 @@ function openPeoplePanel(feature) {
     			const office = createStringIfNotNull(`<b>Business Address:</b> `, attr.USER_Office_Business_Address, `<br>`);
     			const residence = createStringIfNotNull(`<b>Residence:</b> `, attr.USER_Residence_cityDirect, `<br>`);
     			const description = createStringIfNotNull(`<b>Other Description:</b> `, attr.USER_Other_desription, `<br>`);
-    			const boardRent = boardOwnsText ? `<b>Boards or Owns:</b> ${boardOwnsText}<br>` : '';
+    			const boardRent = residenceStatus ? `<b>Boards or Resides:</b> ${residenceStatus}<br>` : '';
     			const POC = attr.USER_POC ? `<b>Person of Color:</b> True<br>` : '';
     			const businessName = createStringIfNotNull(`<b>Business Name:</b> `, attr.USER_Business_Name, `<br>`);
 
@@ -1376,14 +1515,14 @@ function openPeoplePanel(feature) {
             <hr>
     `;
     // 5. Contextual Map Link
+    const escapedAddrForLink = streetAddress ? streetAddress.replace(/'/g, "\\'") : "";
     if (lon && lat) {
-        const escapedAddrForLink = streetAddress ? streetAddress.replace(/'/g, "\\'") : "";
-        contentHTML += `<a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${lon}, ${lat}], zoom: 19})">Zoom to Person</a>`;
-        if (escapedAddrForLink) {
-            contentHTML += `<br><a href="javascript:void(0)" onclick="linkToPlaceFromAddress('${escapedAddrForLink}')">View Place Info</a>`;
-        }
+        contentHTML += `<a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${lon}, ${lat}], zoom: 19})">Zoom to Person</a><br>`;
     } else {
         contentHTML += `<p style="color: #666; font-style: italic;">Zoom to point currently unavailable.</p>`;
+    }
+    if (escapedAddrForLink) {
+        contentHTML += `<a href="javascript:void(0)" onclick="linkToPlaceFromAddress('${escapedAddrForLink}')">View Place Info</a>`;
     }
 	
     contentHTML += `</div>`;
@@ -1407,29 +1546,33 @@ window.linkToPlaceFromAddress = function(address) {
     // 1. Query the index layer to find the record for this address
     const query = pointsLayer.createQuery();
 
-    query.where = "orig_no_street_address = '" + address.replace(/'/g, "''") + "'";
+    query.where = `UPPER(orig_no_street_address) = '${sqlText(address).toUpperCase()}'`;
     
     query.outFields = ["*"];
     query.returnGeometry = true;
 
-    pointsLayer.queryFeatures(query).then(results => {
+    queryWithRetry(() => pointsLayer.queryFeatures(query)).then(results => {
         if (results.features.length > 0) {
             const placeFeature = results.features[0];
-            const targetPid = placeFeature.attributes.place_ID;
             const addr = placeFeature.attributes.orig_no_street_address;
 
             // 2. Switch to the Places tab
             $('#pointsCounter').tab('show');
 
             // 3. Populate the Places information using your existing function
-            queryAndDisplayPlaces(targetPid, addr);
+            queryAndDisplayPlaces(addr, PEOPLE_YEAR);
             
             // 4. Highlight on map
             viewElement.view.goTo(placeFeature.geometry);
         } else {
-            console.warn("No specific architectural record found for: " + address);
+            $('#pointsCounter').tab('show');
+            queryAndDisplayPlaces(address, PEOPLE_YEAR); // No red dot here, but there may still be records
         }
-    }).catch(err => console.error("Error linking to place:", err));
+    }).catch(err => {
+        console.error("Error linking to place:", err);
+        $('#pointsCounter').tab('show');
+        pointsInfo.innerHTML = `<h3>${address}</h3><p>${SERVICE_MESSAGE}</p>`;
+    });
 };
 
 window.linkToPeopleFromAddress = function(address) {
@@ -1547,3 +1690,7 @@ window.startTour = function() {
     })
     .start();
 }
+
+// Start once the map is ready, whether that already happened or is still to come
+viewElement.addEventListener("arcgisViewReadyChange", initializeView);
+initializeView();
