@@ -70,6 +70,75 @@ let timelineRequest = 0;
 // The people come from the 1888 city directory, so they are only linked to 1888 buildings
 const PEOPLE_YEAR = "1888";
 
+// TEST: with ?spaces at the end of the page address, addresses are drawn as shaded spaces when zoomed in (see spaces.js)
+const SHOW_SPACES = new URLSearchParams(window.location.search).has("spaces");
+let spaces = null;
+
+async function startSpaces() {
+    if (!SHOW_SPACES || spaces) return;
+    const { createSpaces } = await import(new URL("spaces.js", document.baseURI).href);
+    spaces = await createSpaces({
+        view: viewElement.view,
+        FeatureLayer,
+        reactiveUtils,
+        pointsLayer,
+        range: () => [Number(dateSlider_l.value), Number(dateSlider_r.value)],
+        getRecords: async (year) => {
+            const results = await queryWithRetry(() => placesLayer.queryFeatures({
+                where: `source_year = '${year}'`,
+                outFields: ["orig_no_street_address"],
+                returnGeometry: true,
+                outSpatialReference: { wkid: 102100 }
+            }));
+            return results.features.filter(f => f.geometry).map(f => ({
+                address: f.attributes.orig_no_street_address, year, x: f.geometry.x, y: f.geometry.y
+            }));
+        }
+    });
+}
+
+// Show the structures and people of one space
+function selectSpace({ space_name: address, obs_year: year }) {
+    applyPointsFilter();
+    lastSelectedAddress = null; // A space belongs to one year, so the date slider doesn't change its details
+    spaces.highlight(address, year).catch(error => console.error("Could not outline the space:", error));
+    queryAndDisplayPlaces(address, String(year));
+    if (String(year) === PEOPLE_YEAR) {
+        queryAndDisplayPeople(address);
+    } else {
+        document.getElementById("personInfo").innerHTML = `<h3>People at ${address}</h3><p>The people come from the ${PEOPLE_YEAR} city directory, so none are linked to this ${year} space.</p>`;
+        document.getElementById("peopleCounter").innerHTML = "People";
+    }
+    featureNode.style.display = "block";
+    collapseIcon.style.display = "block";
+    expandIcon.style.display = "none";
+    $('#pointsCounter').tab('show');
+}
+
+// Spaces can overlap. If a click lands on more than one, list them and let the user pick.
+function chooseSpace(found) {
+    if (found.length === 1) return selectSpace(found[0]);
+    spaces.clear();
+    placesLayer.definitionExpression = "1=0";
+    lastSelectedAddress = null;
+    pointsInfo.innerHTML = "<h3>Spaces here</h3><p>These spaces overlap. Choose one:</p>";
+    const list = document.createElement("ul");
+    list.className = "list-group";
+    for (const space of found) {
+        const item = document.createElement("li");
+        item.className = "list-group-item";
+        item.style.cursor = "pointer";
+        item.textContent = `${space.space_name} (${space.obs_year}), ${space.place_count} structure${space.place_count === 1 ? "" : "s"}`;
+        item.addEventListener("click", () => selectSpace(space));
+        list.appendChild(item);
+    }
+    pointsInfo.appendChild(list);
+    featureNode.style.display = "block";
+    collapseIcon.style.display = "block";
+    expandIcon.style.display = "none";
+    $('#pointsCounter').tab('show');
+}
+
 const SERVICE_MESSAGE = "This information is temporarily unavailable. Please try again in a few minutes.";
 
 // Escape apostrophes so text such as O'Neill is safe inside a SQL string
@@ -211,6 +280,8 @@ function handlePointSelection(objectId) {
             //viewElement.view.whenLayerView(pointsLayer).then(layerView => {
                 //currentHighlight = layerView.highlight(graphicToHighlight); 
             //});
+
+            spaces?.highlight(addressFromIndex).catch(error => console.error("Could not outline the space:", error));
 
             //  Query the detailed placesLayer and update the sidebar
             queryAndDisplayPlaces(addressFromIndex);
@@ -700,6 +771,7 @@ reactiveUtils.watch(
         viewElement.map.add(pointsLayer, Math.max(viewElement.map.layers.indexOf(placesLayer), 0));
         applyPointsFilter(hiddenPointId);
         trackLoadingStatus(pointsLayer);
+        startSpaces().catch(error => console.error("Could not start the spaces:", error));
     };
     getPointsIndex().then(dots => {
         pointsLayer = new FeatureLayer({
@@ -813,6 +885,14 @@ viewElement.view.on("click", (event) => {
     		openPeoplePanel(graphic);
     		return;
 		}
+
+        // A shaded space (test version only)
+        const spacesHere = spaces?.under(response.results) ?? [];
+        if (!indexResult && spacesHere.length) {
+            chooseSpace(spacesHere);
+            return;
+        }
+        spaces?.clear();
 
         // 2. Logic for clicking a Red Index Point (Initial Selection)
         if (indexResult) {
@@ -1303,6 +1383,8 @@ function displayResults(results) {
         opacity: initialOpacity,
     });
 
+    spaces?.matchMap(mapPrefix.mapyear);
+
     // Add the tile layer at index 0 (bottom), underneath the existing points layers
     viewElement.map.add(tileLayer, 0);
     
@@ -1445,6 +1527,7 @@ function updateSliders() {
     	
         queryCount(viewElement.extent); // Re-query maps with new date range
         syncPointsWithTimeline(minVal, maxVal);
+        spaces?.applyYears();
 
         // 3. Refresh Search/Selection (Existing logic)
         const searchText = searchBar.value.trim();
@@ -1561,6 +1644,7 @@ window.linkToPlaceFromAddress = function(address) {
 
             // 3. Populate the Places information using your existing function
             queryAndDisplayPlaces(addr, PEOPLE_YEAR);
+            spaces?.highlight(addr, PEOPLE_YEAR).catch(error => console.error("Could not outline the space:", error));
             
             // 4. Highlight on map
             viewElement.view.goTo(placeFeature.geometry);
