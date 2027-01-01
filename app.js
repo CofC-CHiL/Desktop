@@ -442,6 +442,72 @@ const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#po
             document.getElementById('pointsInfo').innerHTML = `<h3>${originalAddress}</h3><p>${SERVICE_MESSAGE}</p>`;
         });
 }
+// ---- People from the 1888 directory ----
+// The directory is in the public domain, and each entry links to its own page in Google Books
+const DIRECTORY = {
+    name: "1888 Charleston City Directory",
+    page: (number) => `https://books.google.com/books?id=Vu8CAAAAYAAJ&pg=PA${number}`
+};
+
+// Show text from the data as text, even if it contains characters such as & or <
+const safeText = (text) => String(text ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
+// One labelled line, or nothing if there is no value
+const detailLine = (label, value) => String(value ?? '').trim() ? `<b>${label}:</b> ${safeText(value)}<br>` : '';
+
+// Firms, churches and schools have an entry of their own, and it is not a person's
+const isBusiness = (attr) => attr.record_type === "business";
+
+function directoryName(attr) {
+    if (isBusiness(attr)) return attr.USER_business_name_employer || attr.USER_Name_as_given || "Unknown";
+    const parts = [attr.USER_Salutation, attr.USER_Given_Name, attr.USER_Surname];
+    return parts.filter(p => p && String(p).trim() !== '').join(" ") || attr.USER_Name_as_given || "Unknown";
+}
+
+// Everything the directory says in this entry, and where it says it
+function directoryDetails(attr) {
+    const business = isBusiness(attr);
+    const status = { r: "resides", bds: "boards", rooms: "rooms" }[attr.USER_resident_boards];
+    const page = parseInt(attr.USER_F_page_no__, 10);
+    const ownEntry = /^cd1888_\d{6}$/.test(attr.business_entry_ID ?? '')
+        ? `<a href="javascript:void(0)" onclick="openDirectoryEntry('${attr.business_entry_ID}')">View this business</a><br>` : '';
+    const marked = !attr.USER_POC ? ''
+        : business ? `<b>Marked in the directory as:</b> colored<br>` : `<b>Person of Color:</b> True<br>`;
+    return [
+        detailLine("Occupation", attr.USER_cccupation_title),
+        detailLine("Type of Business", attr.industry),
+        business ? '' : detailLine("Business or Employer", attr.USER_business_name_employer),
+        detailLine("Department", attr.department),
+        business ? '' : ownEntry,
+        detailLine(business ? "Address" : "Business Address", attr.USER_Office_Business_Address),
+        detailLine("Owners", attr.owners),
+        detailLine("Officers", attr.officers),
+        detailLine("Residence", attr.USER_Residence_cityDirect),
+        detailLine("Other Description", attr.USER_Other_desription),
+        status && !business ? `<b>Boards or Resides:</b> ${status}<br>` : '',
+        marked,
+        detailLine("Note", attr.entry_note),
+        `<b>Source:</b> ` + (page > 0
+            ? `<a href="${DIRECTORY.page(page)}" target="_blank" rel="noopener">${DIRECTORY.name}, p. ${page}</a>`
+            : DIRECTORY.name) + `<br>`
+    ].join('');
+}
+
+// Open the directory entry of a business from the entry of someone who works there
+window.openDirectoryEntry = async function(entryId) {
+    const info = document.getElementById('personInfo');
+    try {
+        const results = await queryWithRetry(() => peopleLayer.queryFeatures({
+            where: `USER_cd_1888_ID = '${sqlText(entryId)}'`, outFields: ["*"], returnGeometry: true
+        }));
+        if (results.features.length) openPeoplePanel(results.features[0]);
+        else info.insertAdjacentHTML('beforeend', `<p>That entry could not be found.</p>`);
+    } catch (error) {
+        console.error("Error opening the directory entry:", error);
+        info.insertAdjacentHTML('beforeend', `<p>${SERVICE_MESSAGE}</p>`);
+    }
+};
+
 let peopleCount = 0;
 async function queryAndDisplayPeople(streetAddress) {
     if (!streetAddress) return;
@@ -485,25 +551,8 @@ async function queryAndDisplayPeople(streetAddress) {
                 	
                 const targetId = `personDetail_${attr.ObjectID}`;
                 	
-            	let residenceStatus = '';
-            	if (attr.USER_resident_boards === "r") {
-                	residenceStatus = "resides";
-            	} else if (attr.USER_resident_boards === "bds") {
-                	residenceStatus = "boards";
-            	}
-				
 				const escapedLinkAddr = streetAddress.replace(/'/g, "\\'");
-                // Format Name
-                const nameParts = [attr.USER_Salutation, attr.USER_Given_Name, attr.USER_Surname];
-                const concatName = nameParts.filter(p => p && String(p).trim() !== '').join(" ") || attr.USER_Name_as_given || "Unknown";
-                const occupation = createStringIfNotNull(`<b>Occupation:</b> `, attr.USER_cccupation_title, `<br>`);
-                const business = createStringIfNotNull(`<b>Business:</b> `, attr.USER_business_name_employer, `<br>`);
-    			const office = createStringIfNotNull(`<b>Business Address:</b> `, attr.USER_Office_Business_Address, `<br>`);
-    			const residence = createStringIfNotNull(`<b>Residence:</b> `, attr.USER_Residence_cityDirect, `<br>`);
-    			const description = createStringIfNotNull(`<b>Other Description:</b> `, attr.USER_Other_desription, `<br>`);
-    			const boardRent = residenceStatus ? `<b>Boards or Resides:</b> ${residenceStatus}<br>` : '';
-    			const POC = attr.USER_POC ? `<b>Person of Color:</b> True<br>` : '';
-    			const businessName = createStringIfNotNull(`<b>Business Name:</b> `, attr.USER_Business_Name, `<br>`);
+                const concatName = safeText(directoryName(attr));
 
                 const contentTitle = `
     <a style="padding-left:0px;" 
@@ -523,14 +572,8 @@ const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#pe
 				<div class="pointsResultList" style="border-top: 1px solid #ccc; padding-top: 10px; margin-top: 10px;">
                             ${contentTitle}
         					${startOfCollapse}
-                ${occupation || ''}
-                ${businessName || ''}
-                ${office || ''}
-                ${residence || ''}
-                ${description || ''}
-                ${boardRent || ''}
-                ${POC || ''}
-                ${coords ? `<a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${coords[0]}, ${coords[1]}], zoom: 19}); highlightPointByCoords(${coords[0]}, ${coords[1]}); return false;">Zoom to Person</a><br>` : ''}
+                ${directoryDetails(attr)}
+                ${coords ? `<a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${coords[0]}, ${coords[1]}], zoom: 19}); highlightPointByCoords(${coords[0]}, ${coords[1]}); return false;">${isBusiness(attr) ? "Zoom to Business" : "Zoom to Person"}</a><br>` : ''}
                 <a href="javascript:void(0)" onclick="linkToPlaceFromAddress('${escapedLinkAddr}')">View Place Info</a>
                 ${endOfCollapse}</div>
                     `;
@@ -1237,7 +1280,10 @@ function queryPeople(searchText) {
     UPPER(USER_Street) LIKE '%${term}%' OR 
     UPPER(USER_Given_Name) LIKE '%${term}%' OR
     UPPER(USER_Surname) LIKE '%${term}%' OR
-    UPPER(USER_Salutation) LIKE '%${term}%'
+    UPPER(USER_Salutation) LIKE '%${term}%' OR
+    UPPER(industry) LIKE '%${term}%' OR
+    UPPER(owners) LIKE '%${term}%' OR
+    UPPER(officers) LIKE '%${term}%'
 )`;
 
     const peopleQuery = {
@@ -1261,14 +1307,9 @@ function queryPeople(searchText) {
 
         features.forEach((feature) => {
             const attr = feature.attributes;
-            const nameParts = [attr.USER_Salutation, attr.USER_Given_Name, attr.USER_Surname];
-            const uniqueId = `person_list_item_${attr.OBJECTID}`;
-    		const concatName = nameParts.filter(part => part && String(part).trim() !== '').join(" ") 
-                       || attr.USER_Name_as_given 
-                       || "Unknown Name";
             const li = document.createElement("li");
             li.className = "list-group-item";
-            li.innerHTML = `${concatName}`;
+            li.textContent = directoryName(attr);
             
             li.addEventListener("click", () => {
             	const allItems = peopleListElement.querySelectorAll('li');
@@ -1571,43 +1612,20 @@ function openPeoplePanel(feature) {
 
     // 3. Prepare the Content Strings
     const streetAddress = attr.USER_street_number_name;
-    let residenceStatus = '';
-            	if (attr.USER_resident_boards === "r") {
-                	residenceStatus = "resides";
-            	} else if (attr.USER_resident_boards === "bds") {
-                	residenceStatus = "boards";
-            	}
-                // Format Name
-                const nameParts = [attr.USER_Salutation, attr.USER_Given_Name, attr.USER_Surname];
-                const concatName = nameParts.filter(p => p && String(p).trim() !== '').join(" ") || attr.USER_Name_as_given || "Unknown";
-                const occupation = createStringIfNotNull(`<b>Occupation:</b> `, attr.USER_cccupation_title, `<br>`);
-                const business = createStringIfNotNull(`<b>Business:</b> `, attr.USER_business_name_employer, `<br>`);
-    			const office = createStringIfNotNull(`<b>Business Address:</b> `, attr.USER_Office_Business_Address, `<br>`);
-    			const residence = createStringIfNotNull(`<b>Residence:</b> `, attr.USER_Residence_cityDirect, `<br>`);
-    			const description = createStringIfNotNull(`<b>Other Description:</b> `, attr.USER_Other_desription, `<br>`);
-    			const boardRent = residenceStatus ? `<b>Boards or Resides:</b> ${residenceStatus}<br>` : '';
-    			const POC = attr.USER_POC ? `<b>Person of Color:</b> True<br>` : '';
-    			const businessName = createStringIfNotNull(`<b>Business Name:</b> `, attr.USER_Business_Name, `<br>`);
+    const concatName = safeText(directoryName(attr));
 
                 let contentHTML = `
         <div class="person-detail-header">
             <h3>${concatName}</h3>
         </div>
         <div class="person-detail-body" style="padding-top: 10px;">
-            ${occupation || ''}
-            ${businessName || ''}
-            ${business || ''}
-            ${office || ''}
-            ${residence || ''}
-            ${description || ''}
-            ${boardRent || ''}
-            ${POC}
+            ${directoryDetails(attr)}
             <hr>
     `;
     // 5. Contextual Map Link
     const escapedAddrForLink = streetAddress ? streetAddress.replace(/'/g, "\\'") : "";
     if (lon && lat) {
-        contentHTML += `<a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${lon}, ${lat}], zoom: 19})">Zoom to Person</a><br>`;
+        contentHTML += `<a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${lon}, ${lat}], zoom: 19})">${isBusiness(attr) ? "Zoom to Business" : "Zoom to Person"}</a><br>`;
     } else {
         contentHTML += `<p style="color: #666; font-style: italic;">Zoom to point currently unavailable.</p>`;
     }
