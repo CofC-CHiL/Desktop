@@ -121,13 +121,14 @@ const directoriesFor = (buildings = null) => DIRECTORIES.filter(d => buildings
     ? d.buildings === String(buildings)
     : d.year >= Number(dateSlider_l.value) && d.year <= Number(dateSlider_r.value));
 
-// TEST: with ?spaces at the end of the page address, addresses are drawn as shaded spaces when zoomed in (see spaces.js)
-const SHOW_SPACES = new URLSearchParams(window.location.search).has("spaces");
+// Zoomed in, each address is drawn as a shaded space instead of a dot (see spaces.js).
+// With ?dots at the end of the page address, the map keeps its dots.
+const SHOW_SPACES = !new URLSearchParams(window.location.search).has("dots");
 let spaces = null;
 
 async function startSpaces() {
     if (!SHOW_SPACES || spaces) return;
-    const { createSpaces } = await import(new URL("spaces.js", document.baseURI).href);
+    const { createSpaces } = await import(new URL("spaces.js?v=20270102", document.baseURI).href);
     spaces = await createSpaces({
         view: viewElement.view,
         FeatureLayer,
@@ -135,32 +136,37 @@ async function startSpaces() {
         pointsLayer,
         range: () => [Number(dateSlider_l.value), Number(dateSlider_r.value)],
         getRecords: async (year) => {
-            const results = await queryWithRetry(() => placesLayer.queryFeatures({
-                where: `source_year = '${year}'`,
-                outFields: ["orig_no_street_address"],
-                returnGeometry: true,
-                outSpatialReference: { wkid: 102100 }
-            }));
-            return results.features.filter(f => f.geometry).map(f => ({
+            return (await getStructures(year)).filter(f => f.geometry).map(f => ({
                 address: f.attributes.orig_no_street_address, year, x: f.geometry.x, y: f.geometry.y
             }));
         }
     });
 }
 
-// Show the structures and people of one space
-function selectSpace({ space_name: address, obs_year: year }) {
+// Show the structures and people of one space. Without a year, every year at that address is shown.
+function selectSpace({ space_name: address, obs_year: year = null }) {
     endSearch();
     applyPointsFilter();
-    lastSelectedAddress = null; // A space belongs to one year, so the date slider doesn't change its details
+    lastSelectedAddress = year ? null : address; // One year's space stays as it is when the date slider moves
     spaces.highlight(address, year).catch(error => console.error("Could not outline the space:", error));
-    queryAndDisplayPlaces(address, String(year));
+    queryAndDisplayPlaces(address, year && String(year));
     queryAndDisplayPeople(address, year);
     featureNode.style.display = "block";
     collapseIcon.style.display = "block";
     expandIcon.style.display = "none";
     $('#pointsCounter').tab('show');
 }
+
+// From one year's space to everything at the same address
+window.showAllYears = function(address) {
+    address = decodeURIComponent(address);
+    lastSelectedAddress = address;
+    spaces?.highlight(address).catch(error => console.error("Could not outline the space:", error));
+    queryAndDisplayPlaces(address);
+    queryAndDisplayPeople(address);
+};
+const allYearsLink = (address) => `<p><a href="javascript:void(0)" onclick="showAllYears('${
+    encodeURIComponent(address).replace(/'/g, "%27")}')">Show every year at this address</a></p>`;
 
 // Choosing something on the map ends the search, so that old results don't stay beside the new details
 function endSearch() {
@@ -172,8 +178,19 @@ function endSearch() {
     queryPeople("");
 }
 
-// Spaces can overlap. If a click lands on more than one, list them and let the user pick.
-function chooseSpace(found) {
+// Spaces can overlap. If a click lands on more than one address, list them and let the user pick.
+// The same address in two years counts as one.
+function chooseSpace(results) {
+    const byAddress = new Map();
+    for (const space of results) {
+        const key = normalizeAddress(space.space_name);
+        byAddress.set(key, [...(byAddress.get(key) ?? []), space]);
+    }
+    const found = [...byAddress.values()].map(years => ({
+        space_name: years[0].space_name,
+        obs_year: years.length === 1 ? years[0].obs_year : null,
+        years: years.map(s => s.obs_year).sort().join(" and ")
+    }));
     if (found.length === 1) return selectSpace(found[0]);
     spaces.clear();
     placesLayer.definitionExpression = "1=0";
@@ -185,7 +202,7 @@ function chooseSpace(found) {
         const item = document.createElement("li");
         item.className = "list-group-item";
         item.style.cursor = "pointer";
-        item.textContent = `${space.space_name} (${space.obs_year}), ${space.place_count} structure${space.place_count === 1 ? "" : "s"}`;
+        item.textContent = `${space.space_name} (${space.years})`;
         item.addEventListener("click", () => selectSpace(space));
         list.appendChild(item);
     }
@@ -285,12 +302,25 @@ const normalizeAddress = (text) => String(text ?? '').trim().replace(/\s+/g, ' '
 const STREET_TYPES = "STREET|AVENUE|COURT|ALLEY|LANE|ROW|PLACE|SQUARE|WHARF|ROAD|PARK|RANGE|HOME";
 const withoutType = (address) => address.replace(new RegExp(` (?:${STREET_TYPES})$`), '');
 const buildingRequests = new Map();
+const structureRequests = new Map();
+
+// One year's structures: address and location. Used for the links between people and buildings, and for the spaces.
+function getStructures(year) {
+    const key = String(year);
+    if (!structureRequests.has(key)) {
+        const request = queryWithRetry(() => placesLayer.queryFeatures({
+            where: `source_year = '${key}'`, outFields: ["orig_no_street_address"],
+            returnGeometry: true, outSpatialReference: { wkid: 102100 }
+        })).then(({ features }) => features);
+        request.catch(() => structureRequests.delete(key)); // Allow another try later
+        structureRequests.set(key, request);
+    }
+    return structureRequests.get(key);
+}
+
 function getBuildings(year) {
     if (!buildingRequests.has(year)) {
-        const request = queryWithRetry(() => placesLayer.queryFeatures({
-            where: `source_year = '${year}'`, outFields: ["orig_no_street_address"],
-            returnGeometry: true, outSpatialReference: { wkid: 102100 }
-        })).then(({ features }) => {
+        const request = getStructures(year).then(features => {
             const exact = new Map(), loose = new Map();
             for (const { attributes, geometry } of features) {
                 const key = normalizeAddress(attributes.orig_no_street_address);
@@ -480,7 +510,7 @@ function queryAndDisplayPlaces(originalAddress, onlyYear = null) {
     queryWithRetry(() => placesLayer.queryFeatures(query)).then(async (results) => {
     	
         const features = results.features;
-        let contentHTML = `<h3>Structures at ${originalAddress}${onlyYear ? ` (${onlyYear})` : ""}</h3>`;
+        let contentHTML = `<h3>Structures at ${originalAddress}${onlyYear ? ` (${onlyYear})` : ""}</h3>${onlyYear ? allYearsLink(originalAddress) : ""}`;
 
         if (features.length > 0) {
             for (const feature of features) {
@@ -709,7 +739,7 @@ function queryAndDisplayPeople(streetAddress, buildings = null, keepTrail = fals
     counter.innerHTML = "People";
     info.innerHTML = backLink() + `<h3>People at ${safeText(streetAddress)}</h3>` + (directories.length
         ? directories.map(d => `<div data-directory="${d.year}"><h4>${d.name}</h4><p>Loading...</p></div>`).join("")
-        : `<p>${NO_DIRECTORY}</p>`);
+        : `<p>${NO_DIRECTORY}</p>`) + (buildings ? allYearsLink(streetAddress) : "");
 
     // Each section fills in when its own answer comes, so a slow directory doesn't hold up the other
     let total = 0;
@@ -1070,7 +1100,7 @@ viewElement.view.on("click", (event) => {
     		return;
 		}
 		
-        // A shaded space (test version only)
+        // A shaded space
         const spacesHere = spaces?.under(response.results) ?? [];
         if (!indexResult && spacesHere.length) {
             chooseSpace(spacesHere);
@@ -1847,7 +1877,7 @@ window.startTour = function() {
             },
             {
                 element: document.querySelector('#pointToggle'),
-                intro: "Toggle the visibility of the map points on and off."
+                intro: "Toggle the visibility of the map points and spaces on and off. Zoom in, and each point becomes a shaded space: all the buildings that shared an address. Use the box at the bottom of the map to choose the year."
             },
         	{
                 element: document.querySelector('.arcgis-zoom'),

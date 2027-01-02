@@ -1,8 +1,8 @@
 // ====================================================================
-// SPACES (test version)
+// SPACES
 // Draws each address as a shaded space instead of a dot: one space per address per year,
 // made from the structures recorded at that address in that year.
-// app.js only loads this file when the page address ends in ?spaces
+// app.js uses this unless the page address ends in ?dots
 // The shapes are made the same way as in P8_Build_Spaces_Index, so keep the two in step.
 // ====================================================================
 
@@ -91,7 +91,8 @@ export function buildSpaces(records) {
 // getRecords(year) returns that year's structures; range() returns the [first, last] year on the date slider.
 export async function createSpaces({ view, FeatureLayer, reactiveUtils, pointsLayer, getRecords, range }) {
     let layer = null, highlighted = null, request = 0;
-    let wanted = [YEARS[0]]; // the years ticked in the box on the map. One at first, so a click usually finds one space.
+    let wanted = [...YEARS]; // the years ticked in the box on the map. All at first, so that no address is hidden.
+    let waiting = null;      // a space chosen before the spaces were ready, to outline once they are
 
     // --- Box on the map for choosing the year ---
     const box = document.createElement("div");
@@ -127,6 +128,7 @@ export async function createSpaces({ view, FeatureLayer, reactiveUtils, pointsLa
 
     const clear = () => {
         request++;
+        waiting = null;
         highlighted?.remove();
         highlighted = null;
     };
@@ -134,6 +136,7 @@ export async function createSpaces({ view, FeatureLayer, reactiveUtils, pointsLa
     // Outline a space. Without a year, every year's space at that address is outlined.
     async function highlight(address, year = null) {
         clear();
+        waiting = layer ? null : { address, year };
         if (!layer || !address) return;
         const mine = request;
         const layerView = await view.whenLayerView(layer);
@@ -188,6 +191,7 @@ export async function createSpaces({ view, FeatureLayer, reactiveUtils, pointsLa
             pointsLayer.maxScale = CLOSE_UP; // the dots give way to the spaces only once the spaces are ready
             reactiveUtils.watch(() => pointsLayer.visible, visible => { layer.visible = visible; });
             note(view.scale > CLOSE_UP ? "Zoom in to see the spaces" : "");
+            if (waiting) highlight(waiting.address, waiting.year).catch(error => console.error("Could not outline the space:", error));
             return list.length;
         } catch (error) {
             console.error("Could not load the spaces:", error);
