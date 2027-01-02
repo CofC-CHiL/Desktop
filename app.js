@@ -49,7 +49,6 @@ let currentHighlight = null; // Reference to the current highlight graphic
 let tileLayer; // Variable to hold the dynamically loaded TileLayer
 let pointsLayer;
 let placesLayer;
-let peopleLayer;
 let lastSelectedAddress = null;
 let relatedGraphicsLayer;
 const reactiveUtils = await $arcgis.import("@arcgis/core/core/reactiveUtils.js");
@@ -67,8 +66,58 @@ let placeSearchRequest = 0;
 let peopleSearchRequest = 0;
 let timelineRequest = 0;
 
-// The people come from the 1888 city directory, so they are only linked to 1888 buildings
-const PEOPLE_YEAR = "1888";
+// The city directories the people come from. Each one is linked to the buildings of one Sanborn map.
+// Both are in the public domain, and each entry links to its own page in Google Books.
+// To add a directory, add it here: "read" turns one of its records into the names the rest of the page uses.
+const DIRECTORIES = [
+    {
+        year: 1888,
+        buildings: "1888",
+        name: "1888 Charleston City Directory",
+        url: "https://lyre.cofc.edu/server/rest/services/shoc/DBO_people_cd1888/FeatureServer/64",
+        page: (number) => `https://books.google.com/books?id=Vu8CAAAAYAAJ&pg=PA${number}`,
+        entryId: "USER_cd_1888_ID",
+        address: "USER_street_number_name",
+        search: ["USER_Given_Name || ' ' || USER_Surname", "USER_Name_as_given", "USER_Occupation_title__business_CityDir",
+            "USER_cccupation_title", "USER_business_name_employer", "USER_Office_Business_Address", "USER_Street",
+            "USER_street_number_name", "USER_Given_Name", "USER_Surname", "USER_Salutation", "industry", "owners", "officers"],
+        read: (a) => ({
+            entryId: a.USER_cd_1888_ID, business: a.record_type === "business",
+            salutation: a.USER_Salutation, given: a.USER_Given_Name, surname: a.USER_Surname, printedName: a.USER_Name_as_given,
+            occupation: a.USER_cccupation_title, industry: a.industry, businessName: a.USER_business_name_employer,
+            department: a.department, businessEntry: a.business_entry_ID, businessAddress: a.USER_Office_Business_Address,
+            owners: a.owners, officers: a.officers, residence: a.USER_Residence_cityDirect, other: a.USER_Other_desription,
+            status: { r: "resides", bds: "boards", rooms: "rooms" }[a.USER_resident_boards],
+            colored: Boolean(a.USER_POC), note: a.entry_note, page: a.USER_F_page_no__, address: a.USER_street_number_name
+        })
+    },
+    {
+        year: 1904,
+        buildings: "1902",
+        name: "1904 Charleston City Directory",
+        url: "https://lyre.cofc.edu/server/rest/services/shoc/people_cd1904/FeatureServer",
+        page: (number) => `https://books.google.com/books?id=phRPAAAAYAAJ&pg=PA${number}`,
+        entryId: "cd_1904_ID",
+        address: "street_number_name",
+        search: ["given_name || ' ' || surname", "spouse || ' ' || surname", "name", "occupation", "occupation_transcribed",
+            "business_name", "business_address", "street_number_name", "salutation", "industry", "owners", "officers"],
+        read: (a) => ({
+            entryId: a.cd_1904_ID, business: a.record_type === "business",
+            salutation: a.salutation, given: a.given_name, surname: a.surname, printedName: a.name,
+            occupation: a.occupation, industry: a.industry, businessName: a.business_name,
+            businessEntry: a.business_entry_ID, businessAddress: a.business_address,
+            owners: a.owners, officers: a.officers, spouse: a.spouse, residence: a.residence, other: a.other_description,
+            status: { r: "resides", bds: "boards", rms: "rooms" }[a.directory_note],
+            colored: a.colored === "TRUE", note: a.entry_note, page: a.page_no,
+            address: /^same as/i.test(a.street_number_name ?? "") ? "" : a.street_number_name // "Same as business" is not a place
+        })
+    }
+];
+
+// The directories to use: the one linked to a building's year, or else those inside the date range
+const directoriesFor = (buildings = null) => DIRECTORIES.filter(d => buildings
+    ? d.buildings === String(buildings)
+    : d.year >= Number(dateSlider_l.value) && d.year <= Number(dateSlider_r.value));
 
 // TEST: with ?spaces at the end of the page address, addresses are drawn as shaded spaces when zoomed in (see spaces.js)
 const SHOW_SPACES = new URLSearchParams(window.location.search).has("spaces");
@@ -103,12 +152,7 @@ function selectSpace({ space_name: address, obs_year: year }) {
     lastSelectedAddress = null; // A space belongs to one year, so the date slider doesn't change its details
     spaces.highlight(address, year).catch(error => console.error("Could not outline the space:", error));
     queryAndDisplayPlaces(address, String(year));
-    if (String(year) === PEOPLE_YEAR) {
-        queryAndDisplayPeople(address);
-    } else {
-        document.getElementById("personInfo").innerHTML = `<h3>People at ${address}</h3><p>The people come from the ${PEOPLE_YEAR} city directory, so none are linked to this ${year} space.</p>`;
-        document.getElementById("peopleCounter").innerHTML = "People";
-    }
+    queryAndDisplayPeople(address, year);
     featureNode.style.display = "block";
     collapseIcon.style.display = "block";
     expandIcon.style.display = "none";
@@ -139,6 +183,7 @@ function chooseSpace(found) {
     $('#pointsCounter').tab('show');
 }
 
+const NO_DIRECTORY = `The people come from the ${DIRECTORIES.map(d => d.year).join(" and ")} city directories, which are outside the date range you have chosen.`;
 const SERVICE_MESSAGE = "This information is temporarily unavailable. Please try again in a few minutes.";
 
 // Escape apostrophes so text such as O'Neill is safe inside a SQL string
@@ -198,22 +243,31 @@ function toLngLat(geometry) {
     return webMercatorUtils.xyToLngLat(geometry.x, geometry.y);
 }
 
+// Ask one directory a question. A layer that failed to load can't be used again, so a new one is made.
+function askDirectory(directory, query, method = "queryFeatures") {
+    if (!directory.layer || directory.layer.loadStatus === "failed") {
+        directory.layer = new FeatureLayer({ url: directory.url, outFields: ["*"] });
+    }
+    return directory.layer[method]({ outFields: ["*"], returnGeometry: true, outSpatialReference: { wkid: 102100 }, ...query });
+}
+
+const atAddress = (directory, address) => `UPPER(${directory.address}) = '${sqlText(address).toUpperCase()}'`;
+
 // Number of people at an address, or null if unknown. Remembered so each address is only asked once.
 const peopleCounts = new Map();
-async function peopleCountAt(address) {
+async function peopleCountAt(directory, address) {
     if (!address) return 0;
-    if (peopleCounts.has(address)) return peopleCounts.get(address);
-    const query = peopleLayer.createQuery();
-    query.where = `UPPER(USER_street_number_name) = '${sqlText(address).toUpperCase()}'`;
-    const count = await optionalLookup(peopleLayer.queryFeatureCount(query));
-    if (count !== null) peopleCounts.set(address, count);
+    const key = `${directory.year}|${address}`;
+    if (peopleCounts.has(key)) return peopleCounts.get(key);
+    const count = await optionalLookup(askDirectory(directory, { where: atAddress(directory, address) }, "queryFeatureCount"));
+    if (count !== null) peopleCounts.set(key, count);
     return count;
 }
 
-// Whether there is a building record from the directory's year at an address (null if unknown)
-async function hasBuildingInPeopleYear(address) {
+// Whether the map that a directory is linked to has a building at an address (null if unknown)
+async function hasBuildingFor(directory, address) {
     const count = await optionalLookup(placesLayer.queryFeatureCount({
-        where: `UPPER(orig_no_street_address) = '${sqlText(address).toUpperCase()}' AND source_year = '${PEOPLE_YEAR}'`
+        where: `UPPER(orig_no_street_address) = '${sqlText(address).toUpperCase()}' AND source_year = '${directory.buildings}'`
     }));
     return count === null ? null : count > 0;
 }
@@ -373,10 +427,9 @@ function queryAndDisplayPlaces(originalAddress, onlyYear = null) {
                		//const contentTitle = createStringIfNotNull(`<h4>`, attributes.orig_address_no, ` `, attributes.orig_address_street,`</h4>`);
                		const targetId = `placeDetail_${attributes.place_ID}_${attributes.OBJECTID}`;
                		
-                // Only buildings from the directory's year are linked to people
-                const checkCount = String(attributes.source_year) === PEOPLE_YEAR
-                    ? await peopleCountAt(attributes.orig_no_street_address)
-                    : 0;
+                // People are only linked to the buildings of their directory's map
+                const directory = directoriesFor(attributes.source_year)[0];
+                const checkCount = directory ? await peopleCountAt(directory, attributes.orig_no_street_address) : 0;
                 
 const contentTitle = `
     <a style="padding-left:0px;" 
@@ -408,7 +461,7 @@ const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#po
         			const currAdd = createStringIfNotNull(`<b>Current Address:</b> `, currConcatAddress,`<br>`);
         			const currMuni = createStringIfNotNull(`<b>Current Municipality:</b> `,attributes.curr_city,`<br>`);
         			const mapURL = attributes.map_url;
-        			const peopleLink = (checkCount === null || checkCount > 0) ? `<br><a href="javascript:void(0)" onclick="linkToPeopleFromAddress('${escapedAddrForPeople}')">View People at this Address</a>` : "";
+        			const peopleLink = (checkCount === null || checkCount > 0) ? `<br><a href="javascript:void(0)" onclick="linkToPeopleFromAddress('${escapedAddrForPeople}', '${attributes.source_year}')">View People at this Address (${directory.year})</a>` : "";
 
                     contentHTML += `
                         <div class="pointsResultList" style="border-top: 1px solid #ccc; padding-top: 10px; margin-top: 10px;">
@@ -442,12 +495,7 @@ const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#po
             document.getElementById('pointsInfo').innerHTML = `<h3>${originalAddress}</h3><p>${SERVICE_MESSAGE}</p>`;
         });
 }
-// ---- People from the 1888 directory ----
-// The directory is in the public domain, and each entry links to its own page in Google Books
-const DIRECTORY = {
-    name: "1888 Charleston City Directory",
-    page: (number) => `https://books.google.com/books?id=Vu8CAAAAYAAJ&pg=PA${number}`
-};
+// ---- People from the city directories ----
 
 // Show text from the data as text, even if it contains characters such as & or <
 const safeText = (text) => String(text ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -456,51 +504,46 @@ const safeText = (text) => String(text ?? '').replace(/[&<>"']/g, c => `&#${c.ch
 const detailLine = (label, value) => String(value ?? '').trim() ? `<b>${label}:</b> ${safeText(value)}<br>` : '';
 
 // Firms, churches and schools have an entry of their own, and it is not a person's
-const isBusiness = (attr) => attr.record_type === "business";
-
-function directoryName(attr) {
-    if (isBusiness(attr)) return attr.USER_business_name_employer || attr.USER_Name_as_given || "Unknown";
-    const parts = [attr.USER_Salutation, attr.USER_Given_Name, attr.USER_Surname];
-    return parts.filter(p => p && String(p).trim() !== '').join(" ") || attr.USER_Name_as_given || "Unknown";
+function directoryName(entry) {
+    if (entry.business) return entry.businessName || entry.printedName || "Unknown";
+    const parts = [entry.salutation, entry.given, entry.surname];
+    return parts.filter(p => p && String(p).trim() !== '').join(" ") || entry.printedName || "Unknown";
 }
 
 // Everything the directory says in this entry, and where it says it
-function directoryDetails(attr) {
-    const business = isBusiness(attr);
-    const status = { r: "resides", bds: "boards", rooms: "rooms" }[attr.USER_resident_boards];
-    const page = parseInt(attr.USER_F_page_no__, 10);
-    const ownEntry = /^cd1888_\d{6}$/.test(attr.business_entry_ID ?? '')
-        ? `<a href="javascript:void(0)" onclick="openDirectoryEntry('${attr.business_entry_ID}')">View this business</a><br>` : '';
-    const marked = !attr.USER_POC ? ''
-        : business ? `<b>Marked in the directory as:</b> colored<br>` : `<b>Person of Color:</b> True<br>`;
+function directoryDetails(entry, directory) {
+    const { business } = entry;
+    const page = parseInt(entry.page, 10);
+    const ownEntry = /^cd\d{4}_\d{6}$/.test(entry.businessEntry ?? '') && entry.businessEntry !== entry.entryId
+        ? `<a href="javascript:void(0)" onclick="openDirectoryEntry('${entry.businessEntry}')">View this business</a><br>` : '';
     return [
-        detailLine("Occupation", attr.USER_cccupation_title),
-        detailLine("Type of Business", attr.industry),
-        business ? '' : detailLine("Business or Employer", attr.USER_business_name_employer),
-        detailLine("Department", attr.department),
+        detailLine("Occupation", entry.occupation),
+        detailLine("Type of Business", entry.industry),
+        business ? '' : detailLine("Business or Employer", entry.businessName),
+        detailLine("Department", entry.department),
         business ? '' : ownEntry,
-        detailLine(business ? "Address" : "Business Address", attr.USER_Office_Business_Address),
-        detailLine("Owners", attr.owners),
-        detailLine("Officers", attr.officers),
-        detailLine("Residence", attr.USER_Residence_cityDirect),
-        detailLine("Other Description", attr.USER_Other_desription),
-        status && !business ? `<b>Boards or Resides:</b> ${status}<br>` : '',
-        marked,
-        detailLine("Note", attr.entry_note),
+        detailLine(business ? "Address" : "Business Address", entry.businessAddress),
+        detailLine("Owners", entry.owners),
+        detailLine("Officers", entry.officers),
+        detailLine("Spouse", entry.spouse),
+        detailLine("Residence", entry.residence),
+        detailLine("Other Description", entry.other),
+        business ? '' : detailLine("Boards or Resides", entry.status),
+        entry.colored ? `<b>Marked in the directory as:</b> colored<br>` : '',
+        detailLine("Note", entry.note),
         `<b>Source:</b> ` + (page > 0
-            ? `<a href="${DIRECTORY.page(page)}" target="_blank" rel="noopener">${DIRECTORY.name}, p. ${page}</a>`
-            : DIRECTORY.name) + `<br>`
+            ? `<a href="${directory.page(page)}" target="_blank" rel="noopener">${directory.name}, p. ${page}</a>`
+            : directory.name) + `<br>`
     ].join('');
 }
 
 // Open the directory entry of a business from the entry of someone who works there
 window.openDirectoryEntry = async function(entryId) {
     const info = document.getElementById('personInfo');
+    const directory = DIRECTORIES.find(d => entryId.startsWith(`cd${d.year}_`));
     try {
-        const results = await queryWithRetry(() => peopleLayer.queryFeatures({
-            where: `USER_cd_1888_ID = '${sqlText(entryId)}'`, outFields: ["*"], returnGeometry: true
-        }));
-        if (results.features.length) openPeoplePanel(results.features[0]);
+        const results = await queryWithRetry(() => askDirectory(directory, { where: `${directory.entryId} = '${sqlText(entryId)}'` }));
+        if (results.features.length) openPeoplePanel(results.features[0], directory);
         else info.insertAdjacentHTML('beforeend', `<p>That entry could not be found.</p>`);
     } catch (error) {
         console.error("Error opening the directory entry:", error);
@@ -508,87 +551,77 @@ window.openDirectoryEntry = async function(entryId) {
     }
 };
 
-let peopleCount = 0;
-async function queryAndDisplayPeople(streetAddress) {
+// Show the people at an address, with a section for each directory.
+// With a building's year, only the directory linked to that year's map is used.
+let addressPeople = null; // The address on show, so that it can follow the date slider
+let personInfoRequest = 0;
+function queryAndDisplayPeople(streetAddress, buildings = null) {
     if (!streetAddress) return;
+    const requestId = ++personInfoRequest;
+    const directories = directoriesFor(buildings);
+    addressPeople = { address: streetAddress, buildings, shown: directories.map(d => d.year).join() };
 
-    // Sanitize address for SQL
-    const sanitizedAddress = streetAddress.replace(/'/g, "''");
-    const where = `UPPER(USER_street_number_name) = '${sanitizedAddress.toUpperCase()}'`;
+    const info = document.getElementById('personInfo');
+    const counter = document.getElementById("peopleCounter");
+    counter.innerHTML = "People";
+    info.innerHTML = `<h3>People at ${safeText(streetAddress)}</h3>` + (directories.length
+        ? directories.map(d => `<div data-directory="${d.year}"><h4>${d.name}</h4><p>Loading...</p></div>`).join("")
+        : `<p>${NO_DIRECTORY}</p>`);
 
-    const query = peopleLayer.createQuery();
-    query.where = where;
-    query.outFields = ["*"];
-    query.returnGeometry = true;
-    query.outSpatialReference = { wkid: 102100 };
-
-    document.getElementById('personInfo').innerHTML = `<p>Loading people at ${streetAddress}...</p>`;
-
-    if (await hasBuildingInPeopleYear(streetAddress) === false) {
-        document.getElementById('personInfo').innerHTML = `<h3>People at ${streetAddress}</h3><p>There is no ${PEOPLE_YEAR} building record at this address, so no people are linked to it.</p>`;
-        document.getElementById("peopleCounter").innerHTML = "People";
-        return;
-    }
-    
-    queryWithRetry(() => peopleLayer.queryFeatures(query)).then(async (results) => {
-        const features = results.features;
-        let contentHTML = `<h3>People at ${streetAddress}</h3>`;
-
-        // Many people have no location of their own, so use the address's location if there is one
-        let fallbackCoords = null;
-        if (features.some(f => !toLngLat(f.geometry))) {
-            const addrQuery = pointsLayer.createQuery();
-            addrQuery.where = `orig_no_street_address = '${sanitizedAddress}'`;
-            addrQuery.returnGeometry = true;
-            const addrResults = await optionalLookup(pointsLayer.queryFeatures(addrQuery));
-            fallbackCoords = toLngLat(addrResults?.features[0]?.geometry);
-        }
-
-        if (features.length > 0) {
-        	for (const feature of features) {
-                const attr = feature.attributes;
-                const coords = toLngLat(feature.geometry) ?? fallbackCoords;
-                	
-                const targetId = `personDetail_${attr.ObjectID}`;
-                	
-				const escapedLinkAddr = streetAddress.replace(/'/g, "\\'");
-                const concatName = safeText(directoryName(attr));
-
-                const contentTitle = `
-    <a style="padding-left:0px;" 
-       onclick="${coords ? `highlightPointByCoords(${coords[0]}, ${coords[1]})` : ''}" 
-       class="dropdown-toggle btn d-flex justify-content-between align-items-center" 
-       role="button" 
-       data-toggle="collapse" 
-       data-target="#${targetId}" 
-       aria-expanded="false">
-        <h4>${concatName}</h4>
-    </a>
-`;
-
-const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#personInfo">`;
-					const endOfCollapse = `</div>`;
-                contentHTML += `
-				<div class="pointsResultList" style="border-top: 1px solid #ccc; padding-top: 10px; margin-top: 10px;">
-                            ${contentTitle}
-        					${startOfCollapse}
-                ${directoryDetails(attr)}
-                ${coords ? `<a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${coords[0]}, ${coords[1]}], zoom: 19}); highlightPointByCoords(${coords[0]}, ${coords[1]}); return false;">${isBusiness(attr) ? "Zoom to Business" : "Zoom to Person"}</a><br>` : ''}
-                <a href="javascript:void(0)" onclick="linkToPlaceFromAddress('${escapedLinkAddr}')">View Place Info</a>
-                ${endOfCollapse}</div>
-                    `;
-                };
-            } else {
-                contentHTML += "<p>No matching records found.</p>";
-            }
-        document.getElementById('personInfo').innerHTML = contentHTML;
-        // Update the tab counter
-        document.getElementById("peopleCounter").innerHTML = `People (${features.length})`;
-    })
-        .catch(error => {
-        console.error("Error querying peopleLayer:", error);
-        document.getElementById('personInfo').innerHTML = `<h3>People at ${streetAddress}</h3><p>${SERVICE_MESSAGE}</p>`;
+    // Each section fills in when its own answer comes, so a slow directory doesn't hold up the other
+    let total = 0;
+    for (const directory of directories) {
+        const show = (html, count = 0) => {
+            if (requestId !== personInfoRequest) return; // Something else has been opened since
+            info.querySelector(`[data-directory="${directory.year}"]`).innerHTML = `<h4>${directory.name}${count ? ` (${count})` : ""}</h4>${html}`;
+            total += count;
+            if (total) counter.innerHTML = `People (${total})`;
+        };
+        peopleAtAddress(directory, streetAddress).then(({ html, count }) => show(html, count)).catch(error => {
+            console.error(`Error querying the ${directory.name}:`, error);
+            show(`<p>${SERVICE_MESSAGE}</p>`);
         });
+    }
+}
+
+// One directory's section of the list of people at an address
+async function peopleAtAddress(directory, streetAddress) {
+    if (await hasBuildingFor(directory, streetAddress) === false) {
+        return { html: `<p>There is no ${directory.buildings} building record at this address, so no people are linked to it.</p>`, count: 0 };
+    }
+    const { features } = await queryWithRetry(() => askDirectory(directory, { where: atAddress(directory, streetAddress) }));
+    if (!features.length) return { html: "<p>No matching records found.</p>", count: 0 };
+
+    // Many people have no location of their own, so use the address's location if there is one
+    let fallbackCoords = null;
+    if (features.some(f => !toLngLat(f.geometry))) {
+        const addrResults = await optionalLookup(pointsLayer.queryFeatures({
+            where: `orig_no_street_address = '${sqlText(streetAddress)}'`, outFields: ["OBJECTID"], returnGeometry: true
+        }));
+        fallbackCoords = toLngLat(addrResults?.features[0]?.geometry);
+    }
+
+    const escapedLinkAddr = streetAddress.replace(/'/g, "\\'");
+    const html = features.map(feature => {
+        const entry = directory.read(feature.attributes);
+        const coords = toLngLat(feature.geometry) ?? fallbackCoords;
+        const targetId = `personDetail_${entry.entryId}`;
+        return `
+            <div class="pointsResultList" style="border-top: 1px solid #ccc; padding-top: 10px; margin-top: 10px;">
+                <a style="padding-left:0px;"
+                   onclick="${coords ? `highlightPointByCoords(${coords[0]}, ${coords[1]})` : ''}"
+                   class="dropdown-toggle btn d-flex justify-content-between align-items-center"
+                   role="button" data-toggle="collapse" data-target="#${targetId}" aria-expanded="false">
+                    <h4>${safeText(directoryName(entry))}</h4>
+                </a>
+                <div class="collapse" id="${targetId}" data-parent="#personInfo">
+                    ${directoryDetails(entry, directory)}
+                    ${coords ? `<a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${coords[0]}, ${coords[1]}], zoom: 19}); highlightPointByCoords(${coords[0]}, ${coords[1]}); return false;">${entry.business ? "Zoom to Business" : "Zoom to Person"}</a><br>` : ''}
+                    <a href="javascript:void(0)" onclick="linkToPlaceFromAddress('${escapedLinkAddr}', '${directory.buildings}')">View Place Info (${directory.buildings})</a>
+                </div>
+            </div>`;
+    }).join("");
+    return { html, count: features.length };
 }
 // Function to highlight a visible point by coordinates (used by Zoom link)
 window.highlightPointByCoords = function(long, lat) {
@@ -791,23 +824,6 @@ reactiveUtils.watch(
     }
 });
 
-	peopleLayer = new FeatureLayer({
-    url: "https://lyre.cofc.edu/server/rest/services/shoc/DBO_people_cd1888/FeatureServer/64",
-    outFields: ["*"],
-    visible: false,
-    renderer: {
-        type: "simple",
-        visualVariables: [sizeVV],
-        symbol: {
-            type: "simple-marker",
-            style: "circle",
-            color: "#007bff", // Blue for people
-            size: "12px",
-            outline: { color: "#ffffff", width: 1 }
-        }
-    }
-});
-    
     // Draw the dots from the list that is fetched once, so that zooming and panning don't ask the server
     // for them again. If the list can't be loaded, let the map ask the server for the dots itself.
     const addPointsLayer = () => {
@@ -844,8 +860,6 @@ reactiveUtils.watch(
 
 	// Add it to the map above the main pointsLayer
 	viewElement.map.add(placesLayer, 2);
-	
-	viewElement.map.add(peopleLayer, 3);
     
     // === Event Listeners for Map/Sidebar Interaction ===
     
@@ -898,7 +912,6 @@ viewElement.view.on("click", (event) => {
         // Find if we clicked a Detailed Result (Yellow) or an Index Point (Red)
         const detailedResult = response.results.find(result => result.graphic.layer === placesLayer);
         const indexResult = response.results.find(result => result.graphic.layer === pointsLayer);
-        const personResult = response.results.find(result => result.graphic.layer === peopleLayer);
 
         // 1. Logic for clicking a Yellow Detailed Point (Expand Accordion)
         if (detailedResult) {
@@ -923,12 +936,6 @@ viewElement.view.on("click", (event) => {
     		return;
 		}
 		
-		if (personResult) {
-    		const graphic = personResult.graphic;
-    		openPeoplePanel(graphic);
-    		return;
-		}
-
         // A shaded space (test version only)
         const spacesHere = spaces?.under(response.results) ?? [];
         if (!indexResult && spacesHere.length) {
@@ -953,11 +960,6 @@ viewElement.view.on("click", (event) => {
             // Hide the red dot to show the yellow detail underneath
             applyPointsFilter(objectId);
     		
-    		if (peopleLayer) {
-        		const sanitizedAddress = sqlText(streetAddress);
-        		peopleLayer.definitionExpression = `USER_Street_number_name = '${sanitizedAddress}'`;
-    		}
-    		
     		queryAndDisplayPeople(streetAddress);
 
             // Save state and fetch detailed records
@@ -974,11 +976,9 @@ viewElement.view.on("click", (event) => {
         else if (!detailedResult && !indexResult) {
             applyPointsFilter();
     		if (placesLayer) placesLayer.definitionExpression = "1=0";
-    		if (peopleLayer) {
-        peopleLayer.visible = false;
-        peopleLayer.definitionExpression = "1=0";
-    }
     		pointsInfo.innerHTML = "No points selected";
+    		personInfoRequest++; // Ignore answers still on their way
+    		addressPeople = null;
     		document.getElementById('personInfo').innerHTML = "No person point selected";
     document.getElementById("peopleCounter").innerHTML = `People`;
         }
@@ -1002,16 +1002,11 @@ viewElement.view.on("click", (event) => {
         // Toggle layer visibility
 if (selectedValue === "places") {
         pointsLayer.visible = true;
-        if (peopleLayer) peopleLayer.visible = false;
     } else if (selectedValue === "people") {
         pointsLayer.visible = false;
-        if (peopleLayer) {
-            peopleLayer.visible = false;
-            queryPeople(searchBar.value.trim()); // Populate list when switching
-        }
+        queryPeople(searchBar.value.trim()); // Populate list when switching
     } else if (selectedValue === "both") {
         pointsLayer.visible = true;
-        if (peopleLayer) peopleLayer.visible = false;
     }
 });
 
@@ -1249,82 +1244,70 @@ function queryPoints(searchText) {
         });
 }
 
-function queryPeople(searchText) {
-	peopleCount = 0;
-    const peopleListElement = document.getElementById("people-list");
-    const peopleCounter = document.getElementById("peopleCounter");
-    
-    if (!peopleLayer) return;
-    
+// List the entries that match a search, under a heading for each directory.
+// With a building's year, only the directory linked to that year's map is searched.
+let peopleSearch = null; // The search on show, so that it can follow the date slider
+function queryPeople(searchText, buildings = null) {
+    const list = document.getElementById("people-list");
+    const counter = document.getElementById("peopleCounter");
     const requestId = ++peopleSearchRequest;
+    const directories = directoriesFor(buildings);
+    peopleSearch = { text: searchText, buildings, shown: directories.map(d => d.year).join() };
+    counter.innerHTML = `People`;
 
-    // Clear list and show default if no search
-    if (!searchText) {
-        peopleListElement.innerHTML = `<li class="list-group-item">Use the search bar to search people on the map.</li>`;
-        peopleCounter.innerHTML = `People`;
-        return; 
+    const message = (text) => `<li class="list-group-item">${text}</li>`;
+    if (!searchText || !directories.length) {
+        list.innerHTML = message(searchText ? NO_DIRECTORY : "Use the search bar to search people in the city directories.");
+        return;
     }
-	
-    peopleListElement.innerHTML = '<li class="list-group-item">Searching...</li>';
-    peopleCounter.innerHTML = `People`;
 
-    // Build the query
+    list.innerHTML = "";
     const term = sqlText(searchText).toUpperCase();
-    const searchFilter = `(
-    UPPER(USER_Given_Name || ' ' || USER_Surname) LIKE '%${term}%' OR
-    UPPER(USER_Name_as_given) LIKE '%${term}%' OR 
-    UPPER(USER_Occupation_title__business_CityDir) LIKE '%${term}%' OR 
-    UPPER(USER_cccupation_title) LIKE '%${term}%' OR
-    UPPER(USER_business_name_employer) LIKE '%${term}%' OR
-    UPPER(USER_Office_Business_Address) LIKE '%${term}%' OR
-    UPPER(USER_Street) LIKE '%${term}%' OR 
-    UPPER(USER_Given_Name) LIKE '%${term}%' OR
-    UPPER(USER_Surname) LIKE '%${term}%' OR
-    UPPER(USER_Salutation) LIKE '%${term}%' OR
-    UPPER(industry) LIKE '%${term}%' OR
-    UPPER(owners) LIKE '%${term}%' OR
-    UPPER(officers) LIKE '%${term}%'
-)`;
+    let total = 0;
+    for (const directory of directories) {
+        const heading = document.createElement("li");
+        heading.className = "list-group-item font-weight-bold";
+        heading.textContent = `${directory.name}: searching...`;
+        list.appendChild(heading);
 
-    const peopleQuery = {
-        where: searchFilter,
-        outFields: ["*"],
-        returnGeometry: true,
-        returnDistinctValues: false
-    };
-
-    queryWithRetry(() => peopleLayer.queryFeatures(peopleQuery), { stillWanted: () => requestId === peopleSearchRequest }).then((results) => {
-        if (requestId !== peopleSearchRequest) return; // A newer search has replaced this one
-        peopleListElement.innerHTML = "";
-        const features = results.features;
-        peopleCount = features.length;
-        peopleCounter.innerHTML = `People (${features.length})`;
-
-        if (features.length === 0) {
-            peopleListElement.innerHTML = '<li class="list-group-item">No records found matching your search.</li>';
-            return;
-        }
-
-        features.forEach((feature) => {
-            const attr = feature.attributes;
-            const li = document.createElement("li");
-            li.className = "list-group-item";
-            li.textContent = directoryName(attr);
-            
-            li.addEventListener("click", () => {
-            	const allItems = peopleListElement.querySelectorAll('li');
-                allItems.forEach(item => item.classList.remove('active'));
-                li.classList.add('active');
-        		openPeoplePanel(feature);
-    		});
-            peopleListElement.appendChild(li);
+        const where = `(${directory.search.map(field => `UPPER(${field}) LIKE '%${term}%'`).join(" OR ")})`;
+        const stillWanted = () => requestId === peopleSearchRequest;
+        queryWithRetry(() => askDirectory(directory, { where }), { stillWanted }).then(({ features, exceededTransferLimit }) => {
+            if (!stillWanted()) return; // A newer search has replaced this one
+            heading.textContent = `${directory.name} (${exceededTransferLimit ? "first " : ""}${features.length.toLocaleString()})`;
+            total += features.length;
+            counter.innerHTML = `People (${total})`;
+            const items = document.createDocumentFragment();
+            for (const feature of features) {
+                const li = document.createElement("li");
+                li.className = "list-group-item";
+                li.textContent = directoryName(directory.read(feature.attributes));
+                li.addEventListener("click", () => {
+                    list.querySelectorAll('li').forEach(item => item.classList.remove('active'));
+                    li.classList.add('active');
+                    openPeoplePanel(feature, directory);
+                });
+                items.appendChild(li);
+            }
+            if (!features.length) items.appendChild(Object.assign(document.createElement("li"),
+                { className: "list-group-item", textContent: "No records found matching your search." }));
+            heading.after(items);
+        }).catch(error => {
+            if (!stillWanted()) return;
+            console.error(`Error searching the ${directory.name}:`, error);
+            heading.textContent = directory.name;
+            heading.insertAdjacentHTML("afterend", message(SERVICE_MESSAGE));
         });
-    }).catch(error => {
-        if (requestId !== peopleSearchRequest) return;
-        console.error("Error querying people:", error);
-        peopleListElement.innerHTML = `<li class="list-group-item">${SERVICE_MESSAGE}</li>`;
-    });
+    }
 }
+
+// Show the people again if the date slider has added or removed a directory
+function syncPeopleWithTimeline() {
+    const changed = (view) => view && !view.buildings && view.shown !== directoriesFor().map(d => d.year).join();
+    if (changed(peopleSearch)) queryPeople(peopleSearch.text);
+    if (changed(addressPeople)) queryAndDisplayPeople(addressPeople.address);
+}
+
 //	Listener for clicking the source map link in the points info tab
 pointsInfo.addEventListener("click", (event) => {
     const clickedAnchor = event.target.closest('a');
@@ -1569,6 +1552,7 @@ function updateSliders() {
         queryCount(viewElement.extent); // Re-query maps with new date range
         syncPointsWithTimeline(minVal, maxVal);
         spaces?.applyYears();
+        syncPeopleWithTimeline();
 
         // 3. Refresh Search/Selection (Existing logic)
         const searchText = searchBar.value.trim();
@@ -1584,9 +1568,11 @@ function updateSliders() {
 dateSlider_l.addEventListener('input', updateSliders);
 dateSlider_r.addEventListener('input', updateSliders);
 
-function openPeoplePanel(feature) {
+function openPeoplePanel(feature, directory) {
     if (!feature || !feature.attributes) return;
-    const attr = feature.attributes;
+    const entry = directory.read(feature.attributes);
+    personInfoRequest++; // Ignore answers still on their way for an address
+    addressPeople = null;
 
     // 1. Open and Switch Sidebar
     featureNode.style.display = "block";
@@ -1611,26 +1597,26 @@ function openPeoplePanel(feature) {
     }
 
     // 3. Prepare the Content Strings
-    const streetAddress = attr.USER_street_number_name;
-    const concatName = safeText(directoryName(attr));
+    const streetAddress = entry.address;
+    const concatName = safeText(directoryName(entry));
 
                 let contentHTML = `
         <div class="person-detail-header">
             <h3>${concatName}</h3>
         </div>
         <div class="person-detail-body" style="padding-top: 10px;">
-            ${directoryDetails(attr)}
+            ${directoryDetails(entry, directory)}
             <hr>
     `;
     // 5. Contextual Map Link
     const escapedAddrForLink = streetAddress ? streetAddress.replace(/'/g, "\\'") : "";
     if (lon && lat) {
-        contentHTML += `<a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${lon}, ${lat}], zoom: 19})">${isBusiness(attr) ? "Zoom to Business" : "Zoom to Person"}</a><br>`;
+        contentHTML += `<a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${lon}, ${lat}], zoom: 19})">${entry.business ? "Zoom to Business" : "Zoom to Person"}</a><br>`;
     } else {
         contentHTML += `<p style="color: #666; font-style: italic;">Zoom to point currently unavailable.</p>`;
     }
     if (escapedAddrForLink) {
-        contentHTML += `<a href="javascript:void(0)" onclick="linkToPlaceFromAddress('${escapedAddrForLink}')">View Place Info</a>`;
+        contentHTML += `<a href="javascript:void(0)" onclick="linkToPlaceFromAddress('${escapedAddrForLink}', '${directory.buildings}')">View Place Info (${directory.buildings})</a>`;
     }
 	
     contentHTML += `</div>`;
@@ -1644,11 +1630,12 @@ function openPeoplePanel(feature) {
         currentHighlight = null;
     }
 
-    if (lon && lat && peopleLayer) {
+    if (lon && lat) {
         viewElement.view.goTo({ target: [lon, lat], zoom: 18 });
     }
 }
-window.linkToPlaceFromAddress = function(address) {
+// buildings is the year of the map that the person's directory is linked to
+window.linkToPlaceFromAddress = function(address, buildings) {
     if (!address) return;
 
     // 1. Find the dot for this address in the list that's already loaded
@@ -1661,14 +1648,14 @@ window.linkToPlaceFromAddress = function(address) {
             $('#pointsCounter').tab('show');
 
             // 3. Populate the Places information using your existing function
-            queryAndDisplayPlaces(addr, PEOPLE_YEAR);
-            spaces?.highlight(addr, PEOPLE_YEAR).catch(error => console.error("Could not outline the space:", error));
+            queryAndDisplayPlaces(addr, buildings);
+            spaces?.highlight(addr, buildings).catch(error => console.error("Could not outline the space:", error));
             
             // 4. Highlight on map
             viewElement.view.goTo(placeFeature.geometry);
         } else {
             $('#pointsCounter').tab('show');
-            queryAndDisplayPlaces(address, PEOPLE_YEAR); // No red dot here, but there may still be records
+            queryAndDisplayPlaces(address, buildings); // No red dot here, but there may still be records
         }
     }).catch(err => {
         console.error("Error linking to place:", err);
@@ -1677,7 +1664,7 @@ window.linkToPlaceFromAddress = function(address) {
     });
 };
 
-window.linkToPeopleFromAddress = function(address) {
+window.linkToPeopleFromAddress = function(address, buildings) {
     if (!address) return;
 
     // 1. Switch to the People tab
@@ -1696,11 +1683,11 @@ window.linkToPeopleFromAddress = function(address) {
 
     // 3. Trigger the existing search logic for people
     // This updates the list in the People tab
-    queryPeople(address);
+    queryPeople(address, buildings);
 
     // 4. Populate the specific info box for this address
     // This fills the "personInfo" div underneath the list
-    queryAndDisplayPeople(address);
+    queryAndDisplayPeople(address, buildings);
 };
 
 window.startTour = function() {
