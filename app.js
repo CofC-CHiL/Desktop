@@ -80,7 +80,8 @@ const DIRECTORIES = [
         address: "USER_street_number_name",
         search: ["USER_Given_Name || ' ' || USER_Surname", "USER_Name_as_given", "USER_Occupation_title__business_CityDir",
             "USER_cccupation_title", "USER_business_name_employer", "USER_Office_Business_Address", "USER_Street",
-            "USER_street_number_name", "USER_Given_Name", "USER_Surname", "USER_Salutation", "industry", "owners", "officers"],
+            "USER_street_number_name", "USER_Given_Name", "USER_Surname", "USER_Salutation", "industry", "owners", "officers",
+            "entry_note || ' ' || USER_Surname"], // a widow is found by her husband's name: "widow of John F." + "Backus"
         read: (a) => ({
             entryId: a.USER_cd_1888_ID, business: a.record_type === "business",
             salutation: a.USER_Salutation, given: a.USER_Given_Name, surname: a.USER_Surname, printedName: a.USER_Name_as_given,
@@ -100,7 +101,8 @@ const DIRECTORIES = [
         entryId: "cd_1904_ID",
         address: "street_number_name",
         search: ["given_name || ' ' || surname", "spouse || ' ' || surname", "name", "occupation", "occupation_transcribed",
-            "business_name", "business_address", "street_number_name", "salutation", "industry", "owners", "officers"],
+            "business_name", "business_address", "street_number_name", "salutation", "industry", "owners", "officers",
+            "entry_note || ' ' || surname"],
         read: (a) => ({
             entryId: a.cd_1904_ID, business: a.record_type === "business",
             salutation: a.salutation, given: a.given_name, surname: a.surname, printedName: a.name,
@@ -651,7 +653,10 @@ window.openDirectoryEntry = async function(entryId) {
     const directory = DIRECTORIES.find(d => entryId.startsWith(`cd${d.year}_`));
     try {
         const results = await queryWithRetry(() => askDirectory(directory, { where: `${directory.entryId} = '${sqlText(entryId)}'` }));
-        if (results.features.length) openPeoplePanel(results.features[0], directory);
+        if (results.features.length) {
+            keepOnTrail();
+            openPeoplePanel(results.features[0], directory, true);
+        }
         else info.insertAdjacentHTML('beforeend', `<p>That entry could not be found.</p>`);
     } catch (error) {
         console.error("Error opening the directory entry:", error);
@@ -663,8 +668,38 @@ window.openDirectoryEntry = async function(entryId) {
 // With a building's year, only the directory linked to that year's map is used.
 let addressPeople = null; // The address on show, so that it can follow the date slider
 let personInfoRequest = 0;
-function queryAndDisplayPeople(streetAddress, buildings = null) {
+
+// The way back. Following a link from an address to a person, or from a person to their employer, keeps what
+// was on show. A new search, or choosing something else on the map, starts again.
+let personTrail = [];
+let personView = null; // { title, reopen } for what is on show now
+const backLink = () => personTrail.length
+    ? `<p style="margin-bottom: 8px;"><a href="javascript:void(0)" onclick="goBackToPeople()">&larr; Back to ${safeText(personTrail[personTrail.length - 1].title)}</a></p>` : '';
+function keepOnTrail() {
+    if (!personView) return;
+    personTrail.push({
+        ...personView, addressPeople,
+        html: document.getElementById('personInfo').innerHTML,
+        tab: document.getElementById("peopleCounter").innerHTML
+    });
+}
+window.goBackToPeople = function() {
+    const last = personTrail.pop();
+    if (!last) return;
+    const info = document.getElementById('personInfo');
+    personInfoRequest++; // Ignore answers still on their way
+    if (/Loading\.\.\.|Finding this entry/.test(last.html)) return last.reopen(); // It was left before it had finished
+    personView = { title: last.title, reopen: last.reopen };
+    addressPeople = last.addressPeople;
+    info.innerHTML = last.html;
+    document.getElementById("peopleCounter").innerHTML = last.tab;
+    info.querySelector(".collapse.show")?.parentElement.scrollIntoView({ block: "nearest" }); // The person who was open
+    syncPeopleWithTimeline(); // The date slider may have moved
+};
+function queryAndDisplayPeople(streetAddress, buildings = null, keepTrail = false) {
     if (!streetAddress) return;
+    if (!keepTrail) personTrail = [];
+    personView = { title: `People at ${streetAddress}`, reopen: () => queryAndDisplayPeople(streetAddress, buildings, true) };
     const requestId = ++personInfoRequest;
     const directories = directoriesFor(buildings);
     addressPeople = { address: streetAddress, buildings, shown: directories.map(d => d.year).join() };
@@ -672,7 +707,7 @@ function queryAndDisplayPeople(streetAddress, buildings = null) {
     const info = document.getElementById('personInfo');
     const counter = document.getElementById("peopleCounter");
     counter.innerHTML = "People";
-    info.innerHTML = `<h3>People at ${safeText(streetAddress)}</h3>` + (directories.length
+    info.innerHTML = backLink() + `<h3>People at ${safeText(streetAddress)}</h3>` + (directories.length
         ? directories.map(d => `<div data-directory="${d.year}"><h4>${d.name}</h4><p>Loading...</p></div>`).join("")
         : `<p>${NO_DIRECTORY}</p>`);
 
@@ -1078,7 +1113,8 @@ viewElement.view.on("click", (event) => {
     		if (placesLayer) placesLayer.definitionExpression = "1=0";
     		pointsInfo.innerHTML = "No points selected";
     		personInfoRequest++; // Ignore answers still on their way
-    		addressPeople = null;
+    		addressPeople = personView = null;
+    		personTrail = [];
     		document.getElementById('personInfo').innerHTML = "No person point selected";
     document.getElementById("peopleCounter").innerHTML = `People`;
         }
@@ -1373,7 +1409,8 @@ function queryPeople(searchText, buildings = null) {
     }
 
     list.innerHTML = "";
-    const term = sqlText(searchText).toUpperCase();
+    // Spaces and full stops match anything between the words, so "John Backus" also finds "John F. Backus"
+    const term = sqlText(searchText).toUpperCase().split(/[\s.]+/).filter(Boolean).join("%");
     let total = 0;
     for (const directory of directories) {
         const heading = document.createElement("li");
@@ -1392,7 +1429,9 @@ function queryPeople(searchText, buildings = null) {
             for (const feature of features) {
                 const li = document.createElement("li");
                 li.className = "list-group-item";
-                li.textContent = directoryName(directory.read(feature.attributes));
+                const entry = directory.read(feature.attributes);
+                const widow = /^widow of\b.*/i.exec(entry.note ?? "");
+                li.textContent = directoryName(entry) + (widow ? `, ${widow[0]}` : "");
                 li.addEventListener("click", () => {
                     list.querySelectorAll('li').forEach(item => item.classList.remove('active'));
                     li.classList.add('active');
@@ -1416,7 +1455,7 @@ function queryPeople(searchText, buildings = null) {
 function syncPeopleWithTimeline() {
     const changed = (view) => view && !view.buildings && view.shown !== directoriesFor().map(d => d.year).join();
     if (changed(peopleSearch)) queryPeople(peopleSearch.text);
-    if (changed(addressPeople)) queryAndDisplayPeople(addressPeople.address);
+    if (changed(addressPeople)) queryAndDisplayPeople(addressPeople.address, null, true);
 }
 
 //	Listener for clicking the source map link in the points info tab
@@ -1679,9 +1718,11 @@ function updateSliders() {
 dateSlider_l.addEventListener('input', updateSliders);
 dateSlider_r.addEventListener('input', updateSliders);
 
-function openPeoplePanel(feature, directory) {
+function openPeoplePanel(feature, directory, keepTrail = false) {
     if (!feature || !feature.attributes) return;
     const entry = directory.read(feature.attributes);
+    if (!keepTrail) personTrail = [];
+    personView = { title: directoryName(entry), reopen: () => openPeoplePanel(feature, directory, true) };
     const requestId = ++personInfoRequest; // Ignore answers still on their way for an address
     addressPeople = null;
 
@@ -1700,7 +1741,7 @@ function openPeoplePanel(feature, directory) {
     // 2. Show the entry straight away, then again with its links once the buildings and the employer are known
     const show = (buildings, employer = null, loading = false) => {
         const places = locate(entry, buildings, employer);
-        document.getElementById('personInfo').innerHTML = `
+        document.getElementById('personInfo').innerHTML = `${backLink()}
             <div class="person-detail-header"><h3>${safeText(directoryName(entry))}</h3></div>
             <div class="person-detail-body" style="padding-top: 10px;">
                 ${directoryDetails(entry, directory, places, employer)}
@@ -1776,7 +1817,8 @@ window.linkToPeopleFromAddress = function(address, buildings) {
 
     // 4. Populate the specific info box for this address
     // This fills the "personInfo" div underneath the list
-    queryAndDisplayPeople(address, buildings);
+    if (personView?.title !== `People at ${address}`) keepOnTrail();
+    queryAndDisplayPeople(address, buildings, true);
 };
 
 window.startTour = function() {
