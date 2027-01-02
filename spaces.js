@@ -88,8 +88,9 @@ export function buildSpaces(records) {
 }
 
 // Set up the spaces on the map.
-// getRecords(year) returns that year's structures; range() returns the [first, last] year on the date slider.
-export async function createSpaces({ view, FeatureLayer, reactiveUtils, pointsLayer, getRecords, range }) {
+// getRecords(year) returns that year's structures. years() returns what the date slider covers:
+// the years whose maps fall inside it (seen), and the last map before it starts (presumed, or null).
+export async function createSpaces({ view, FeatureLayer, reactiveUtils, pointsLayer, getRecords, years }) {
     let layer = null, highlighted = null, request = 0;
     let wanted = [...YEARS]; // the years ticked in the box on the map. All at first, so that no address is hidden.
     let waiting = null;      // a space chosen before the spaces were ready, to outline once they are
@@ -97,24 +98,59 @@ export async function createSpaces({ view, FeatureLayer, reactiveUtils, pointsLa
     // --- Box on the map for choosing the year ---
     const box = document.createElement("div");
     box.className = "esri-widget";
-    box.style.cssText = "padding:8px 12px;font-size:14px;";
+    box.style.cssText = "padding:8px 12px;font-size:14px;max-width:330px;line-height:1.35;";
     box.innerHTML = `<b>Spaces</b> ` + YEARS.map(y => `
         <label style="margin:0 0 0 10px;cursor:pointer;color:#1B1E1D;">
             <input type="checkbox" value="${y}" ${wanted.includes(y) ? "checked" : ""}>
-            <span style="display:inline-block;width:12px;height:12px;background:rgba(${COLORS[y]},0.6);"></span> ${y}
-        </label>`).join("") + `<div class="spaces-note"></div>`;
+            <span class="swatch" style="display:inline-block;width:14px;height:12px;border:2px solid transparent;"></span> ${y}
+        </label>`).join("") + `<div class="spaces-years"></div><div class="spaces-note"></div>`;
     const note = (text) => { box.querySelector(".spaces-note").textContent = text; };
     view.ui.add(box, "bottom-left");
 
     const tick = () => box.querySelectorAll("input").forEach(input => { input.checked = wanted.includes(Number(input.value)); });
+
+    // Solid shading for the years that were seen, a dashed outline for the year that is presumed
+    const symbolFor = (year, presumed) => presumed
+        ? { type: "simple-fill", color: [...COLORS[year], 0.05], outline: { type: "simple-line", color: [...COLORS[year], 0.9], width: 1.25, style: "short-dash" } }
+        : { type: "simple-fill", color: [...COLORS[year], SHADE], outline: null };
+    const rendererFor = (presumed) => ({
+        type: "unique-value",
+        field: "obs_year",
+        uniqueValueInfos: YEARS.map(y => ({ value: y, symbol: symbolFor(y, y === presumed) }))
+    });
+
+    // Say what the map is showing when some of it is presumed
+    const explain = () => {
+        const { first, last, seen, presumed, all } = years();
+        const range = first === last ? `${first}` : `${first}\u2013${last}`;
+        box.querySelector(".spaces-years").textContent = !all.length
+            ? `${range}: SHOC has no building data this early. It begins in ${YEARS[0]}.`
+            : !wanted.includes(presumed) ? ""
+            : !seen.length ? `${range}: SHOC has no building data for these years. Outlined: last seen in ${presumed}, presumed still there.`
+            : `${range}: shaded buildings were seen in ${seen.join(" and ")}. Outlined: last seen in ${presumed}, presumed still there.`;
+        box.querySelectorAll("label").forEach(label => {
+            const year = Number(label.querySelector("input").value), color = `rgba(${COLORS[year]},`;
+            const swatch = label.querySelector(".swatch");
+            swatch.style.background = year === presumed ? "none" : `${color}0.6)`;
+            swatch.style.border = year === presumed ? `2px dashed ${color}0.9)` : "2px solid transparent";
+            label.style.opacity = all.includes(year) ? 1 : 0.45;
+        });
+    };
+
+    let drawnPresumed = null;
     const applyYears = () => {
+        explain();
         if (!layer) return;
-        const [first, last] = range();
-        const inRange = (years) => years.filter(y => y >= first && y <= last);
+        const { all, presumed } = years();
+        const inRange = (list) => list.filter(y => all.includes(y));
         // If the date slider rules out every ticked year, tick the years it does include
-        if (wanted.length && !inRange(wanted).length && inRange(YEARS).length) {
-            wanted = inRange(YEARS);
+        if (wanted.length && !inRange(wanted).length && all.length) {
+            wanted = [...all];
             tick();
+        }
+        if (presumed !== drawnPresumed) {
+            layer.renderer = rendererFor(presumed);
+            drawnPresumed = presumed;
         }
         const shown = inRange(wanted);
         layer.definitionExpression = shown.length ? `obs_year IN (${shown.join(",")})` : "1=0";
@@ -176,14 +212,7 @@ export async function createSpaces({ view, FeatureLayer, reactiveUtils, pointsLa
                 spatialReference: { wkid: 102100 },
                 visible: pointsLayer.visible,
                 minScale: CLOSE_UP,
-                renderer: {
-                    type: "unique-value",
-                    field: "obs_year",
-                    uniqueValueInfos: YEARS.map(y => ({
-                        value: y,
-                        symbol: { type: "simple-fill", color: [...COLORS[y], SHADE], outline: null }
-                    }))
-                }
+                renderer: rendererFor(null)
             });
             applyYears();
             view.map.add(layer, Math.max(view.map.layers.indexOf(pointsLayer), 0)); // under the dots
@@ -200,6 +229,8 @@ export async function createSpaces({ view, FeatureLayer, reactiveUtils, pointsLa
             return 0;
         }
     }
+
+    explain();
 
     // Fetch the structures the first time someone zooms in
     const ready = reactiveUtils.whenOnce(() => view.scale > 0 && view.scale <= CLOSE_UP).then(load);

@@ -56,6 +56,7 @@ const FeatureFilter = await $arcgis.import("@arcgis/core/layers/support/FeatureF
 let currentLoaderHandle = null; // Stores the active watcher
 let loadingTimer; // Stores the debounce timer
 let timelineFilter = "1=1";
+let seenFilter = null; // The dots seen inside the date range. The others are presumed, and are drawn faintly. Null if all were seen.
 let trackLoadingStatus = () => {}; // Set up once the map is ready
 let hiddenPointId = null; // OBJECTID of the red dot hidden while its details are shown
 let viewInitialized = false; // Guards against running the map setup twice
@@ -116,10 +117,28 @@ const DIRECTORIES = [
     }
 ];
 
+// ---- What the date range shows ----
+// A source sees buildings on one date, but a building goes on standing until something shows that it has gone.
+// So a range shows the buildings seen inside it, and also those of the last map made before it starts,
+// presumed to be still there. The map draws those as outlines, and says so. Nothing presumed is ever stored.
+// People are not carried forward, because they move: each directory counts only for its own year.
+const BUILDING_YEARS = [1888, 1902];
+function buildingYears() {
+    const [first, last] = [Number(dateSlider_l.value), Number(dateSlider_r.value)];
+    const seen = BUILDING_YEARS.filter(y => y >= first && y <= last);
+    const earlier = BUILDING_YEARS.filter(y => y < first);
+    const presumed = earlier.length ? Math.max(...earlier) : null;
+    return { first, last, seen, presumed, all: [...(presumed ? [presumed] : []), ...seen] };
+}
+const buildingYearsWhere = () => {
+    const { all } = buildingYears();
+    return all.length ? `source_year IN (${all.map(y => `'${y}'`).join(", ")})` : "1=0";
+};
+
 // The directories to use: the one linked to a building's year, or else those inside the date range
-const directoriesFor = (buildings = null) => DIRECTORIES.filter(d => buildings
-    ? d.buildings === String(buildings)
-    : d.year >= Number(dateSlider_l.value) && d.year <= Number(dateSlider_r.value));
+const inDateRange = (directory) => directory.year >= Number(dateSlider_l.value) && directory.year <= Number(dateSlider_r.value);
+const directoriesFor = (buildings = null) => DIRECTORIES.filter(d => buildings ? d.buildings === String(buildings) : inDateRange(d));
+const directoriesKey = (buildings) => directoriesFor(buildings).map(d => d.year + (inDateRange(d) ? "" : " outside")).join();
 
 // Zoomed in, each address is drawn as a shaded space instead of a dot (see spaces.js).
 // With ?dots at the end of the page address, the map keeps its dots.
@@ -128,13 +147,13 @@ let spaces = null;
 
 async function startSpaces() {
     if (!SHOW_SPACES || spaces) return;
-    const { createSpaces } = await import(new URL("spaces.js?v=20270102", document.baseURI).href);
+    const { createSpaces } = await import(new URL("spaces.js?v=20270102d", document.baseURI).href);
     spaces = await createSpaces({
         view: viewElement.view,
         FeatureLayer,
         reactiveUtils,
         pointsLayer,
-        range: () => [Number(dateSlider_l.value), Number(dateSlider_r.value)],
+        years: buildingYears,
         getRecords: async (year) => {
             return (await getStructures(year)).filter(f => f.geometry).map(f => ({
                 address: f.attributes.orig_no_street_address, year, x: f.geometry.x, y: f.geometry.y
@@ -165,7 +184,7 @@ window.showAllYears = function(address) {
     queryAndDisplayPlaces(address);
     queryAndDisplayPeople(address);
 };
-const allYearsLink = (address) => `<p><a href="javascript:void(0)" onclick="showAllYears('${
+const allYearsLink = (address) => buildingYears().all.length < 2 ? "" : `<p><a href="javascript:void(0)" onclick="showAllYears('${
     encodeURIComponent(address).replace(/'/g, "%27")}')">Show every year at this address</a></p>`;
 
 // Choosing something on the map ends the search, so that old results don't stay beside the new details
@@ -195,6 +214,7 @@ function chooseSpace(results) {
     spaces.clear();
     placesLayer.definitionExpression = "1=0";
     lastSelectedAddress = null;
+    shownPlace = null;
     pointsInfo.innerHTML = "<h3>Spaces here</h3><p>These spaces overlap. Choose one:</p>";
     const list = document.createElement("ul");
     list.className = "list-group";
@@ -385,11 +405,27 @@ const showLink = (building, text) => `<a href="javascript:void(0)" title="Show o
 let pointsIndexRequest = null;
 function getPointsIndex() {
     if (!pointsIndexRequest) {
-        pointsIndexRequest = queryWithRetry(() => pointsLayer.queryFeatures({
+        const fromIndex = queryWithRetry(() => pointsLayer.queryFeatures({
             where: "1=1",
             outFields: ["OBJECTID", "orig_no_street_address"],
             returnGeometry: true
         })).then(results => results.features);
+        // If that service is slow to wake, work the same list out from the buildings, one dot for each address
+        let answered = false;
+        fromIndex.then(() => { answered = true; }, () => {});
+        const fromBuildings = new Promise(resolve => setTimeout(resolve, 3000)).then(async () => {
+            if (answered) return fromIndex;
+            const dots = new Map();
+            for (const { attributes, geometry } of (await Promise.all(BUILDING_YEARS.map(getStructures))).flat()) {
+                const address = attributes.orig_no_street_address;
+                const key = normalizeAddress(address);
+                if (key && geometry && !dots.has(key)) {
+                    dots.set(key, { attributes: { OBJECTID: dots.size + 1, orig_no_street_address: address }, geometry });
+                }
+            }
+            return [...dots.values()];
+        });
+        pointsIndexRequest = Promise.any([fromIndex, fromBuildings]);
         pointsIndexRequest.catch(() => { pointsIndexRequest = null; }); // Allow another try later
     }
     return pointsIndexRequest;
@@ -411,6 +447,7 @@ function applyPointsFilter(excludeId = null) {
     const where = parts.join(" AND ");
     viewElement.view.whenLayerView(pointsLayer).then(layerView => {
         layerView.filter = where ? new FeatureFilter({ where }) : null;
+        layerView.featureEffect = seenFilter ? { filter: { where: seenFilter }, excludedEffect: "opacity(40%)" } : null;
     }).catch(error => console.error("Could not filter points:", error));
 }
 
@@ -481,19 +518,37 @@ function createStringIfNotNull(...variables) {
 
 // Globally define the function to query the placesLayer for related features
 // onlyYear limits the records to one year, whatever the date slider says
+let shownPlace = null; // What the Places tab is showing, so that it can follow the date slider
+
+// For a building seen only before the date range: what SHOC presumes, and what the next map shows at the same spot
+async function presumption(feature) {
+    const year = Number(feature.attributes.source_year);
+    const { presumed, seen, first, last } = buildingYears();
+    if (year !== presumed) return "";
+    const next = BUILDING_YEARS.find(y => y > year);
+    let later = "";
+    const structures = next ? await optionalLookup(getStructures(next)) : null;
+    if (structures) {
+        const { x, y } = feature.geometry;
+        const reach = 5 * Math.cosh(y / 6378137); // 5 metres, at this distance from the equator
+        later = structures.some(({ geometry: g }) => g && Math.hypot(g.x - x, g.y - y) <= reach)
+            ? ` The ${next} map also shows a building at this spot.`
+            : ` The ${next} map shows no building at this spot, so it may have gone by then.`;
+    }
+    return `<p style="border-left: 3px dashed #792530; padding-left: 8px; margin: 6px 0;"><b>Presumed.</b> Last seen in ${year}.${seen.length ? "" : ` SHOC has no building data for ${
+        first === last ? first : `${first}\u2013${last}`}.`}${later}</p>`;
+}
+
 function queryAndDisplayPlaces(originalAddress, onlyYear = null) {
     if (!originalAddress) {
         document.getElementById('pointsInfo').innerHTML = `<h3>[Address Unknown]</h3><p>Could not retrieve details.</p>`;
         return;
     }
 
-    const minYear = document.getElementById('dateSlider_l').value;
-    const maxYear = document.getElementById('dateSlider_r').value;
-
     // 1. Update the filter to show ONLY the points related to this address and year range
-    const finalWhereClause = `UPPER(orig_no_street_address) = '${sqlText(originalAddress).toUpperCase()}' AND ${onlyYear
-        ? `source_year = '${onlyYear}'`
-        : `CAST(source_year AS INTEGER) >= ${minYear} AND CAST(source_year AS INTEGER) <= ${maxYear}`}`;
+    const finalWhereClause = `UPPER(orig_no_street_address) = '${sqlText(originalAddress).toUpperCase()}' AND ${
+        onlyYear ? `source_year = '${onlyYear}'` : buildingYearsWhere()}`;
+    shownPlace = { address: originalAddress, year: onlyYear };
     
     // This line replaces .removeAll() and .add()
     placesLayer.definitionExpression = finalWhereClause;
@@ -515,6 +570,7 @@ function queryAndDisplayPlaces(originalAddress, onlyYear = null) {
         if (features.length > 0) {
             for (const feature of features) {
                 const attributes = feature.attributes;
+                const presumedNote = await presumption(feature);
                 const y = feature.geometry.y;
                 	const x = feature.geometry.x;
                 	const [long, lat] = webMercatorUtils.xyToLngLat(x, y);
@@ -543,7 +599,7 @@ const contentTitle = `
        data-toggle="collapse" 
        data-target="#${targetId}" 
        aria-expanded="false">
-        <h4>${attributes.function_prime ?? "use not recorded"} (${attributes.source_year})</h4>
+        <h4>${attributes.function_prime ?? "use not recorded"} (${presumedNote ? "last seen " : ""}${attributes.source_year})</h4>
     </a>
 `;
 const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#pointsInfo">`;
@@ -571,6 +627,7 @@ const startOfCollapse = `<div class="collapse" id="${targetId}" data-parent="#po
                         <div class="pointsResultList" style="border-top: 1px solid #ccc; padding-top: 10px; margin-top: 10px;">
                             ${contentTitle}
         					${startOfCollapse}
+                    		${presumedNote}
                     		${sourcePlat ?? ``}
                 			${origAdd ?? ``}
                     		${primMat ?? ``}
@@ -732,21 +789,24 @@ function queryAndDisplayPeople(streetAddress, buildings = null, keepTrail = fals
     personView = { title: `People at ${streetAddress}`, reopen: () => queryAndDisplayPeople(streetAddress, buildings, true) };
     const requestId = ++personInfoRequest;
     const directories = directoriesFor(buildings);
-    addressPeople = { address: streetAddress, buildings, shown: directories.map(d => d.year).join() };
+    addressPeople = { address: streetAddress, buildings, shown: directoriesKey(buildings) };
 
     const info = document.getElementById('personInfo');
     const counter = document.getElementById("peopleCounter");
     counter.innerHTML = "People";
     info.innerHTML = backLink() + `<h3>People at ${safeText(streetAddress)}</h3>` + (directories.length
         ? directories.map(d => `<div data-directory="${d.year}"><h4>${d.name}</h4><p>Loading...</p></div>`).join("")
-        : `<p>${NO_DIRECTORY}</p>`) + (buildings ? allYearsLink(streetAddress) : "");
+        : `<p>${NO_DIRECTORY}</p><p>See who was listed here in ${DIRECTORIES.map(d => `<a href="javascript:void(0)" onclick="linkToPeopleFromAddress('${
+            streetAddress.replace(/'/g, "\\'")}', '${d.buildings}')">${d.year}</a>`).join(" or ")}.</p>`) + (buildings ? allYearsLink(streetAddress) : "");
 
     // Each section fills in when its own answer comes, so a slow directory doesn't hold up the other
     let total = 0;
     for (const directory of directories) {
         const show = (html, count = 0) => {
             if (requestId !== personInfoRequest) return; // Something else has been opened since
-            info.querySelector(`[data-directory="${directory.year}"]`).innerHTML = `<h4>${directory.name}${count ? ` (${count})` : ""}</h4>${html}`;
+            const moved = count && !inDateRange(directory)
+                ? `<p><i>Listed in ${directory.year}, outside the years you have chosen. People move, so they may not have been here then.</i></p>` : "";
+            info.querySelector(`[data-directory="${directory.year}"]`).innerHTML = `<h4>${directory.name}${count ? ` (${count})` : ""}</h4>${moved}${html}`;
             total += count;
             if (total) counter.innerHTML = `People (${total})`;
         };
@@ -1142,6 +1202,7 @@ viewElement.view.on("click", (event) => {
             applyPointsFilter();
     		if (placesLayer) placesLayer.definitionExpression = "1=0";
     		pointsInfo.innerHTML = "No points selected";
+    		shownPlace = null;
     		personInfoRequest++; // Ignore answers still on their way
     		addressPeople = personView = null;
     		personTrail = [];
@@ -1311,10 +1372,7 @@ function queryPoints(searchText) {
     const requestId = ++placeSearchRequest;
     
     // Get the current date range values from the sliders
-    const minYear = document.getElementById('dateSlider_l').value;
-    const maxYear = document.getElementById('dateSlider_r').value;
-    
-    let whereClause = `CAST(source_year AS INTEGER) >= ${minYear} AND CAST(source_year AS INTEGER) <= ${maxYear}`;
+    let whereClause = buildingYearsWhere();
     
     // If search text is empty, reset the list
     if (!searchText) {
@@ -1429,7 +1487,7 @@ function queryPeople(searchText, buildings = null) {
     const counter = document.getElementById("peopleCounter");
     const requestId = ++peopleSearchRequest;
     const directories = directoriesFor(buildings);
-    peopleSearch = { text: searchText, buildings, shown: directories.map(d => d.year).join() };
+    peopleSearch = { text: searchText, buildings, shown: directoriesKey(buildings) };
     counter.innerHTML = `People`;
 
     const message = (text) => `<li class="list-group-item">${text}</li>`;
@@ -1483,9 +1541,9 @@ function queryPeople(searchText, buildings = null) {
 
 // Show the people again if the date slider has added or removed a directory
 function syncPeopleWithTimeline() {
-    const changed = (view) => view && !view.buildings && view.shown !== directoriesFor().map(d => d.year).join();
-    if (changed(peopleSearch)) queryPeople(peopleSearch.text);
-    if (changed(addressPeople)) queryAndDisplayPeople(addressPeople.address, null, true);
+    const changed = (view) => view && view.shown !== directoriesKey(view.buildings);
+    if (changed(peopleSearch)) queryPeople(peopleSearch.text, peopleSearch.buildings);
+    if (changed(addressPeople)) queryAndDisplayPeople(addressPeople.address, addressPeople.buildings, true);
 }
 
 //	Listener for clicking the source map link in the points info tab
@@ -1677,33 +1735,25 @@ opacityInput.addEventListener('input', function() {
 
 let sliderTimeout;
 
-// Work out which places fall in the date range, then filter the red dots to match
-function syncPointsWithTimeline(minVal, maxVal) {
+// Show the dots for the date range: every address with a building that was seen, or is presumed to be still there
+async function syncPointsWithTimeline() {
     const requestId = ++timelineRequest;
-
-    // The full range includes everything, so there is nothing to ask the server
-    if (minVal <= Number(dateSlider_l.min) && maxVal >= Number(dateSlider_r.max)) {
-        timelineFilter = "1=1";
-        applyPointsFilter(hiddenPointId);
-        return;
-    }
-
-    const pointQuery = {
-        where: `CAST(source_year AS INTEGER) >= ${minVal} AND CAST(source_year AS INTEGER) <= ${maxVal}`,
-        outFields: ["orig_no_street_address"],
-        returnDistinctValues: true,
-        returnGeometry: false
+    const { seen, presumed, all } = buildingYears();
+    const idsFor = async (years) => {
+        const structures = (await Promise.all(years.map(getStructures))).flat();
+        const ids = (await findDotsForPlaces(structures)).map(dot => dot.attributes.OBJECTID);
+        return ids.length ? `OBJECTID IN (${ids.join(",")})` : "1=0";
     };
-
-    queryWithRetry(() => placesLayer.queryFeatures(pointQuery))
-        .then((results) => findDotsForPlaces(results.features))
-        .then((dots) => {
-        if (requestId !== timelineRequest) return; // The slider has moved again
-        timelineFilter = dots.length > 0
-            ? `OBJECTID IN (${dots.map(f => f.attributes.OBJECTID).join(",")})`
-            : "1=0";
+    try {
+        const everything = all.length === BUILDING_YEARS.length;
+        const [shown, observed] = [everything ? "1=1" : await idsFor(all), presumed ? await idsFor(seen) : null];
+        if (requestId !== timelineRequest) return; // The slider has moved since
+        timelineFilter = shown;
+        seenFilter = observed;
         applyPointsFilter(hiddenPointId);
-    }).catch(err => console.error("Timeline Sync Error:", err));
+    } catch (error) {
+        console.error("Timeline Sync Error:", error);
+    }
 }
 
 // Function to handle dual date range slider updates and debounce map query
@@ -1735,7 +1785,7 @@ function updateSliders() {
         }
     	
         queryCount(viewElement.extent); // Re-query maps with new date range
-        syncPointsWithTimeline(minVal, maxVal);
+        syncPointsWithTimeline();
         spaces?.applyYears();
         syncPeopleWithTimeline();
 
@@ -1746,6 +1796,8 @@ function updateSliders() {
         }
         if (lastSelectedAddress !== null) {
             queryAndDisplayPlaces(lastSelectedAddress);
+        } else if (shownPlace?.year) {
+            queryAndDisplayPlaces(shownPlace.address, shownPlace.year); // Seen or presumed may have changed
         }
     }, 300);
 }
