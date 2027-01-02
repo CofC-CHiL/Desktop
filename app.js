@@ -1583,6 +1583,10 @@ function displayResults(results) {
     const platAuth = createStringIfNotNull(`<b>Author:</b> `,mapPrefix.map_author,`<br>`);
     const platCart = createStringIfNotNull(`<b>Cartographer/Surveyor:</b> `, mapPrefix.cartographer,`<br>`);
             
+    // USGS georectified its own map; the Center did the rest
+    const rectifiedBy = String(mapPrefix.georectified_by ?? '').trim();
+    const platRect = detailLine("Georectified by", !rectifiedBy || rectifiedBy === "USGS" ? rectifiedBy : `Center for Historical Landscapes (${rectifiedBy})`);
+
     // Show/expand the sidebar and display map info
     featureNode.style.display = "block";
     if (window.innerWidth < 850) {
@@ -1602,7 +1606,8 @@ function displayResults(results) {
         ${platCart ?? ''}
         <b>Original Repository:</b> ${mapPrefix.repository_url
             ? `<a target="_blank" href="${mapPrefix.repository_url}">${mapPrefix.orig_reposistory ?? 'View repository'}</a>`
-            : (mapPrefix.orig_reposistory ?? '[unknown]')}<hr>
+            : (mapPrefix.orig_reposistory ?? '[unknown]')}<br>
+        ${platRect}<hr>
         <a target="_blank" href="${mapPrefix.service_url}">View Service URL</a><br>
         <a href="javascript:void(0)" onclick="window.zoomToTileLayerExtent(); return false;">Zoom to Map Extent</a>
         `;
