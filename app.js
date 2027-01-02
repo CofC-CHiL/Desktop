@@ -148,6 +148,7 @@ async function startSpaces() {
 
 // Show the structures and people of one space
 function selectSpace({ space_name: address, obs_year: year }) {
+    endSearch();
     applyPointsFilter();
     lastSelectedAddress = null; // A space belongs to one year, so the date slider doesn't change its details
     spaces.highlight(address, year).catch(error => console.error("Could not outline the space:", error));
@@ -157,6 +158,16 @@ function selectSpace({ space_name: address, obs_year: year }) {
     collapseIcon.style.display = "block";
     expandIcon.style.display = "none";
     $('#pointsCounter').tab('show');
+}
+
+// Choosing something on the map ends the search, so that old results don't stay beside the new details
+function endSearch() {
+    if (!searchBar.value) return;
+    searchBar.value = "";
+    searchButton.innerHTML = "Search";
+    queryCount(viewElement.extent);
+    queryPoints("");
+    queryPeople("");
 }
 
 // Spaces can overlap. If a click lands on more than one, list them and let the user pick.
@@ -264,16 +275,76 @@ async function peopleCountAt(directory, address) {
     return count;
 }
 
-// Whether the map that a directory is linked to has a building at an address (null if unknown)
-async function hasBuildingFor(directory, address) {
-    const count = await optionalLookup(placesLayer.queryFeatureCount({
-        where: `UPPER(orig_no_street_address) = '${sqlText(address).toUpperCase()}' AND source_year = '${directory.buildings}'`
-    }));
-    return count === null ? null : count > 0;
-}
-
 // Addresses are compared without regard to capitals or extra spaces
 const normalizeAddress = (text) => String(text ?? '').trim().replace(/\s+/g, ' ').toUpperCase();
+
+// Every address with a building on one year's Sanborn map, and where it is. Fetched once per year and reused.
+// Resolves to { exact, loose }: exact has each address as it is, loose has it without "Street", "Alley" and so on.
+const STREET_TYPES = "STREET|AVENUE|COURT|ALLEY|LANE|ROW|PLACE|SQUARE|WHARF|ROAD|PARK|RANGE|HOME";
+const withoutType = (address) => address.replace(new RegExp(` (?:${STREET_TYPES})$`), '');
+const buildingRequests = new Map();
+function getBuildings(year) {
+    if (!buildingRequests.has(year)) {
+        const request = queryWithRetry(() => placesLayer.queryFeatures({
+            where: `source_year = '${year}'`, outFields: ["orig_no_street_address"],
+            returnGeometry: true, outSpatialReference: { wkid: 102100 }
+        })).then(({ features }) => {
+            const exact = new Map(), loose = new Map();
+            for (const { attributes, geometry } of features) {
+                const key = normalizeAddress(attributes.orig_no_street_address);
+                const coords = toLngLat(geometry);
+                if (!key || !coords || exact.has(key)) continue;
+                const building = { address: attributes.orig_no_street_address, coords, year };
+                exact.set(key, building);
+                loose.set(withoutType(key), [...(loose.get(withoutType(key)) ?? []), building]);
+            }
+            return { exact, loose };
+        });
+        request.catch(() => buildingRequests.delete(year)); // Allow another try later
+        buildingRequests.set(year, request);
+    }
+    return buildingRequests.get(year);
+}
+
+// Find the building for an address as the directory prints it, such as "263 King" or "rear 78 E Bay".
+// The directories leave out "Street", but not "Avenue", "Court" and the rest. Returns null if there is no clear answer.
+const PRINTED = { E: "EAST", W: "WEST", N: "NORTH", S: "SOUTH", ST: "SAINT", CT: "COURT", AL: "ALLEY", LA: "LANE", AV: "AVENUE", AVE: "AVENUE",
+    WHF: "WHARF", SQ: "SQUARE", PL: "PLACE", RD: "ROAD" };
+function findBuilding(buildings, printed) {
+    const text = normalizeAddress(printed).replace(/½/g, " 1/2").replace(/\s+/g, " ");
+    if (!buildings || !text) return null;
+    if (buildings.exact.has(text)) return buildings.exact.get(text);
+    // One number, a range, or several: "35-37 Tradd", "174 and 176 East Bay"
+    const [, written, rest] = /(?:^|[^\d/])((?:\d+(?: 1\/2)?(?: ?(?:,|-|&|\bAND\b) ?)*)+) ?([A-Z][A-Z'. ]*)/.exec(text) ?? [];
+    if (!written) return null;
+    const street = rest.split(/ (?:NEAR|CORNER|COR|OPPOSITE|OPP|REAR|AND|BETWEEN|OVER|UP|ROOMS?|OFFICE) ?/)[0].trim()
+        .replace(/\bST\.? (?=[A-Z])/g, "SAINT ").split(" ")
+        .map(word => word === "ST" ? "STREET" : PRINTED[word.replace(/\.$/, "")] ?? word).join(" ");
+    const numbers = [written.replace(/ ?- ?/g, "-").trim(), ...written.match(/\d+(?: 1\/2)?/g)];
+    for (const number of numbers) {
+        const key = `${number} ${street}`;
+        const found = buildings.exact.get(key) ?? buildings.exact.get(`${key} STREET`);
+        if (found) return found;
+        const similar = buildings.loose.get(key) ?? [];
+        if (similar.length === 1) return similar[0];
+    }
+    return null;
+}
+
+// Zoom to a building, and show its details in the Places tab
+window.showBuilding = function(address, year) {
+    getBuildings(year).then(({ exact }) => {
+        const building = exact.get(normalizeAddress(decodeURIComponent(address)));
+        if (!building) return;
+        lastSelectedAddress = null; // This is one year's building, so the date slider doesn't change its details
+        queryAndDisplayPlaces(building.address, year);
+        viewElement.view.goTo({ center: building.coords, zoom: 19 });
+        highlightPointByCoords(...building.coords);
+        spaces?.highlight(building.address, year).catch(error => console.error("Could not outline the space:", error));
+    }).catch(error => console.error("Could not show the building:", error));
+};
+const showLink = (building, text) => `<a href="javascript:void(0)" title="Show on the map" onclick="showBuilding('${
+    encodeURIComponent(building.address).replace(/'/g, "%27")}', '${building.year}')">${safeText(text)}</a>`;
 
 // The list of red dots (OBJECTID, address and location), fetched once and reused, so that opening a dot
 // doesn't need another trip to the server.
@@ -339,6 +410,7 @@ function handlePointSelection(objectId) {
 
             //  Query the detailed placesLayer and update the sidebar
             queryAndDisplayPlaces(addressFromIndex);
+            queryAndDisplayPeople(addressFromIndex);
 
             //  Update UI state (show sidebar/switch tab)
             featureNode.style.display = "block";
@@ -506,12 +578,47 @@ const detailLine = (label, value) => String(value ?? '').trim() ? `<b>${label}:<
 // Firms, churches and schools have an entry of their own, and it is not a person's
 function directoryName(entry) {
     if (entry.business) return entry.businessName || entry.printedName || "Unknown";
-    const parts = [entry.salutation, entry.given, entry.surname];
+    const [, given, suffix] = /^(.*?)(?:,? (Jr|Sr|2d|3d)\.?)?$/.exec(String(entry.given ?? '').trim()) ?? [null, entry.given]; // "Joseph G Jr"
+    const parts = [entry.salutation, given, entry.surname, suffix];
     return parts.filter(p => p && String(p).trim() !== '').join(" ") || entry.printedName || "Unknown";
 }
 
+// The entries of the firms that these people work for, by ID
+async function employersOf(directory, entries) {
+    const ids = [...new Set(entries.filter(e => !e.business && e.businessEntry !== e.entryId && /^cd\d{4}_\d{6}$/.test(e.businessEntry ?? ''))
+        .map(e => e.businessEntry))];
+    if (!ids.length) return new Map();
+    const results = await optionalLookup(askDirectory(directory, {
+        where: `${directory.entryId} IN (${ids.map(id => `'${id}'`).join(", ")})`, returnGeometry: false
+    }), 15000);
+    return new Map((results?.features ?? []).map(f => directory.read(f.attributes)).map(e => [e.entryId, e]));
+}
+
+// Where an entry's addresses are on the map. Each is null if there is no building there.
+function locate(entry, buildings, employer) {
+    return {
+        home: findBuilding(buildings, entry.address) ?? findBuilding(buildings, entry.residence),
+        work: findBuilding(buildings, entry.businessAddress),
+        employer: entry.businessAddress ? null : findBuilding(buildings, employer?.businessAddress)
+    };
+}
+
+// An address line that leads to the building on the map, if there is one
+const addressLine = (label, value, building) => building && String(value ?? '').trim()
+    ? `<b>${label}:</b> ${showLink(building, value)}<br>` : detailLine(label, value);
+
+// The links below an entry, or why there are none
+function mapLinks(entry, directory, buildings, { home, work, employer }) {
+    if (!buildings) return '';
+    const places = [[home, "Zoom to Residence"], [work, entry.business ? "Zoom to Business" : "Zoom to Business Address"], [employer, "Zoom to Employer"]];
+    const links = places.filter(([building]) => building).map(([building, text]) => `${showLink(building, text)}<br>`).join('');
+    if (links) return links + (home ?? work ? `<a href="javascript:void(0)" onclick="linkToPlaceFromAddress('${
+        sqlText((home ?? work).address).replace(/''/g, "\\'")}', '${directory.buildings}')">View Place Info (${directory.buildings})</a>` : '');
+    return `<p style="color: #666; font-style: italic;">SHOC has no ${directory.buildings} building for this entry, so it can't be shown on the map.</p>`;
+}
+
 // Everything the directory says in this entry, and where it says it
-function directoryDetails(entry, directory) {
+function directoryDetails(entry, directory, { home, work, employer: employerPlace } = {}, employer = null) {
     const { business } = entry;
     const page = parseInt(entry.page, 10);
     const ownEntry = /^cd\d{4}_\d{6}$/.test(entry.businessEntry ?? '') && entry.businessEntry !== entry.entryId
@@ -522,11 +629,12 @@ function directoryDetails(entry, directory) {
         business ? '' : detailLine("Business or Employer", entry.businessName),
         detailLine("Department", entry.department),
         business ? '' : ownEntry,
-        detailLine(business ? "Address" : "Business Address", entry.businessAddress),
+        addressLine(business ? "Address" : "Business Address", entry.businessAddress, work),
+        business || entry.businessAddress ? '' : addressLine("Employer's Address", employer?.businessAddress, employerPlace),
         detailLine("Owners", entry.owners),
         detailLine("Officers", entry.officers),
         detailLine("Spouse", entry.spouse),
-        detailLine("Residence", entry.residence),
+        addressLine("Residence", entry.residence, home),
         detailLine("Other Description", entry.other),
         business ? '' : detailLine("Boards or Resides", entry.status),
         entry.colored ? `<b>Marked in the directory as:</b> colored<br>` : '',
@@ -586,38 +694,29 @@ function queryAndDisplayPeople(streetAddress, buildings = null) {
 
 // One directory's section of the list of people at an address
 async function peopleAtAddress(directory, streetAddress) {
-    if (await hasBuildingFor(directory, streetAddress) === false) {
+    // If the list of buildings can't be loaded, the people are still shown, without links to the map
+    const buildings = await getBuildings(directory.buildings).catch(() => null);
+    if (buildings && !buildings.exact.has(normalizeAddress(streetAddress))) {
         return { html: `<p>There is no ${directory.buildings} building record at this address, so no people are linked to it.</p>`, count: 0 };
     }
     const { features } = await queryWithRetry(() => askDirectory(directory, { where: atAddress(directory, streetAddress) }));
     if (!features.length) return { html: "<p>No matching records found.</p>", count: 0 };
 
-    // Many people have no location of their own, so use the address's location if there is one
-    let fallbackCoords = null;
-    if (features.some(f => !toLngLat(f.geometry))) {
-        const addrResults = await optionalLookup(pointsLayer.queryFeatures({
-            where: `orig_no_street_address = '${sqlText(streetAddress)}'`, outFields: ["OBJECTID"], returnGeometry: true
-        }));
-        fallbackCoords = toLngLat(addrResults?.features[0]?.geometry);
-    }
-
-    const escapedLinkAddr = streetAddress.replace(/'/g, "\\'");
-    const html = features.map(feature => {
-        const entry = directory.read(feature.attributes);
-        const coords = toLngLat(feature.geometry) ?? fallbackCoords;
+    const entries = features.map(feature => directory.read(feature.attributes));
+    const employers = await employersOf(directory, entries);
+    const html = entries.map(entry => {
+        const employer = employers.get(entry.businessEntry);
+        const places = locate(entry, buildings, employer);
         const targetId = `personDetail_${entry.entryId}`;
         return `
             <div class="pointsResultList" style="border-top: 1px solid #ccc; padding-top: 10px; margin-top: 10px;">
-                <a style="padding-left:0px;"
-                   onclick="${coords ? `highlightPointByCoords(${coords[0]}, ${coords[1]})` : ''}"
-                   class="dropdown-toggle btn d-flex justify-content-between align-items-center"
+                <a style="padding-left:0px;" class="dropdown-toggle btn d-flex justify-content-between align-items-center"
                    role="button" data-toggle="collapse" data-target="#${targetId}" aria-expanded="false">
                     <h4>${safeText(directoryName(entry))}</h4>
                 </a>
                 <div class="collapse" id="${targetId}" data-parent="#personInfo">
-                    ${directoryDetails(entry, directory)}
-                    ${coords ? `<a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${coords[0]}, ${coords[1]}], zoom: 19}); highlightPointByCoords(${coords[0]}, ${coords[1]}); return false;">${entry.business ? "Zoom to Business" : "Zoom to Person"}</a><br>` : ''}
-                    <a href="javascript:void(0)" onclick="linkToPlaceFromAddress('${escapedLinkAddr}', '${directory.buildings}')">View Place Info (${directory.buildings})</a>
+                    ${directoryDetails(entry, directory, places, employer)}
+                    ${mapLinks(entry, directory, buildings, places)}
                 </div>
             </div>`;
     }).join("");
@@ -960,6 +1059,7 @@ viewElement.view.on("click", (event) => {
             // Hide the red dot to show the yellow detail underneath
             applyPointsFilter(objectId);
     		
+    		endSearch();
     		queryAndDisplayPeople(streetAddress);
 
             // Save state and fetch detailed records
@@ -1072,12 +1172,13 @@ function queryCount(extent) {
     const maxYear = dateSlider_r.value;
 
     const searchText = searchBar.value.trim().toUpperCase();
-    const isWanted = ({ attributes, geometry }) => {
+    const isHere = ({ attributes, geometry }) => {
         const year = parseInt(attributes.mapyear, 10);
         return year >= Number(minYear) && year <= Number(maxYear)
-            && (!searchText || MAP_SEARCH_FIELDS.some(field => String(attributes[field] ?? '').toUpperCase().includes(searchText)))
             && (!extent || !geometry?.extent || extent.intersects(geometry.extent));
     };
+
+    const isMatch = ({ attributes }) => MAP_SEARCH_FIELDS.some(field => String(attributes[field] ?? '').toUpperCase().includes(searchText));
 
     const loading = document.createElement("li");
     loading.className = "list-group-item";
@@ -1089,7 +1190,17 @@ function queryCount(extent) {
         .finally(() => loading.remove())
         .then((maps) => {
             if (requestId !== mapListRequest) return; // A newer request has replaced this one
-            const results = { features: maps.filter(isWanted) };
+            // A search for a person or a street rarely matches a map, so then list every map that covers this area
+            const here = maps.filter(isHere);
+            const matches = searchText ? here.filter(isMatch) : here;
+            const results = { features: matches.length ? matches : here };
+            if (searchText && !matches.length && here.length) {
+                const note = document.createElement("li");
+                note.className = "list-group-item";
+                note.style.pointerEvents = "none";
+                note.textContent = `No map titles match "${searchBar.value.trim()}". These maps cover this area:`;
+                resultsList.appendChild(note);
+            }
             // 1. Extract and sort features by mapyear
             const sortedFeatures = results.features
             .filter((feature) => feature.attributes.mapyear)
@@ -1571,7 +1682,7 @@ dateSlider_r.addEventListener('input', updateSliders);
 function openPeoplePanel(feature, directory) {
     if (!feature || !feature.attributes) return;
     const entry = directory.read(feature.attributes);
-    personInfoRequest++; // Ignore answers still on their way for an address
+    const requestId = ++personInfoRequest; // Ignore answers still on their way for an address
     addressPeople = null;
 
     // 1. Open and Switch Sidebar
@@ -1586,52 +1697,30 @@ function openPeoplePanel(feature, directory) {
     expandIcon.style.display = "none";
     $('#peopleCounter').tab('show');
 
-    // 2. Extract Geometry safely
-    let lon = null, lat = null;
-    if (feature.geometry) {
-        lon = feature.geometry.longitude || feature.geometry.x;
-        lat = feature.geometry.latitude || feature.geometry.y;
-    } else {
-        // We log a warning instead of returning so the rest of the function runs
-        console.warn("No geometry found for this record. Populating text fields only.");
-    }
+    // 2. Show the entry straight away, then again with its links once the buildings and the employer are known
+    const show = (buildings, employer = null, loading = false) => {
+        const places = locate(entry, buildings, employer);
+        document.getElementById('personInfo').innerHTML = `
+            <div class="person-detail-header"><h3>${safeText(directoryName(entry))}</h3></div>
+            <div class="person-detail-body" style="padding-top: 10px;">
+                ${directoryDetails(entry, directory, places, employer)}
+                <hr>
+                ${loading ? "<p>Finding this entry on the map...</p>" : mapLinks(entry, directory, buildings, places)}
+            </div>`;
+        return places;
+    };
+    show(null, null, true);
+    Promise.all([getBuildings(directory.buildings).catch(() => null), employersOf(directory, [entry])]).then(([buildings, employers]) => {
+        if (requestId !== personInfoRequest) return; // Something else has been opened since
+        const { home, work, employer } = show(buildings, employers.get(entry.businessEntry));
+        const coords = (home ?? work ?? employer)?.coords ?? toLngLat(feature.geometry);
+        if (coords) viewElement.view.goTo({ center: coords, zoom: 18 });
+    });
 
-    // 3. Prepare the Content Strings
-    const streetAddress = entry.address;
-    const concatName = safeText(directoryName(entry));
-
-                let contentHTML = `
-        <div class="person-detail-header">
-            <h3>${concatName}</h3>
-        </div>
-        <div class="person-detail-body" style="padding-top: 10px;">
-            ${directoryDetails(entry, directory)}
-            <hr>
-    `;
-    // 5. Contextual Map Link
-    const escapedAddrForLink = streetAddress ? streetAddress.replace(/'/g, "\\'") : "";
-    if (lon && lat) {
-        contentHTML += `<a href="javascript:void(0)" onclick="window.SHOC_VIEW.view.goTo({center: [${lon}, ${lat}], zoom: 19})">${entry.business ? "Zoom to Business" : "Zoom to Person"}</a><br>`;
-    } else {
-        contentHTML += `<p style="color: #666; font-style: italic;">Zoom to point currently unavailable.</p>`;
-    }
-    if (escapedAddrForLink) {
-        contentHTML += `<a href="javascript:void(0)" onclick="linkToPlaceFromAddress('${escapedAddrForLink}', '${directory.buildings}')">View Place Info (${directory.buildings})</a>`;
-    }
-	
-    contentHTML += `</div>`;
-
-    // 6. Update DOM
-    document.getElementById('personInfo').innerHTML = contentHTML;
-
-    // 7. Map Actions: Only run if we actually have spatial data
+    // 3. Clear the last highlight
     if (currentHighlight) {
         currentHighlight.remove();
         currentHighlight = null;
-    }
-
-    if (lon && lat) {
-        viewElement.view.goTo({ target: [lon, lat], zoom: 18 });
     }
 }
 // buildings is the year of the map that the person's directory is linked to
